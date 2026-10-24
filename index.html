@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tummy Buddy – Healthy school meals</title>
+<meta name="description" content="Fresh fruit box, lunch and snacks delivered to your child’s school in Lucknow.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@700;800&family=Nunito+Sans:wght@400;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="top" id="top"></header>
+  <main id="view" tabindex="-1"><p class="center muted">Loading…</p></main>
+</div>
+<div id="recaptcha"></div>
+
+<script type="module">
+import { A, F, auth, db, CONFIG, esc, rupee, keyOf, fromKey, addDays, niceDate, canChange, SLOTS, loadSettings,
+  perDay, schoolName, isServiceDay, toast, waLink, upiLink, logo, friendlyError, MONTHS,
+  streakOf, rewardsOf, nextReward, rewardId, badgeSVG, downloadBadge } from './common.js';
+
+const $ = s => document.querySelector(s);
+const S = { user: null, st: CONFIG.DEFAULTS, kids: [], holidays: [], menu: null, offs: {}, deliveries: [], payments: [],
+  view: 'home', kidId: null, calOffset: 0, payPlan: 'this', otp: null, busy: false };
+const kid = () => S.kids.find(k => k.id === S.kidId);
+const pendingFor = k => S.payments.filter(p => p.kidId === k.id && p.status === 'pending').reduce((a, p) => a + (p.amount || 0), 0);
+const isHoliday = (k, key) => S.holidays.some(h => h.date === key && (h.school === 'ALL' || h.school === schoolName(k)));
+
+// ---------------- data ----------------
+async function loadAll() {
+  S.st = await loadSettings();
+  const uid = S.user.uid, tk = keyOf(new Date());
+  const [kq, hq, mq, dq, pq] = await Promise.all([
+    F.getDocs(F.query(F.collection(db, 'kids'), F.where('ownerUid', '==', uid))),
+    F.getDocs(F.query(F.collection(db, 'holidays'), F.where('date', '>=', keyOf(addDays(new Date(), -45))))),
+    F.getDoc(F.doc(db, 'menus', tk)),
+    F.getDocs(F.query(F.collection(db, 'deliveries'), F.where('ownerUid', '==', uid))),
+    F.getDocs(F.query(F.collection(db, 'payments'), F.where('ownerUid', '==', uid)))
+  ]);
+  S.kids = kq.docs.map(d => ({ id: d.id, ...d.data() }));
+  S.holidays = hq.docs.map(d => d.data());
+  S.menu = mq.exists() ? mq.data() : null;
+  S.deliveries = dq.docs.map(d => d.data());
+  S.payments = pq.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+  S.offs = {};
+  await Promise.all(S.kids.map(async k => {
+    const o = await F.getDocs(F.collection(db, 'kids', k.id, 'offs'));
+    S.offs[k.id] = new Set(o.docs.map(d => d.id));
+  }));
+}
+
+// ---------------- views ----------------
+function header() {
+  $('#top').innerHTML = `<div class="brand">${logo(40)}<span><span class="t">Tummy</span> <span class="b">Buddy</span></span></div>`
+    + (S.user ? `<button class="btn small" data-act="signout">Sign out</button>` : '');
+}
+
+function landing() {
+  const p = S.st.prices, r = rewardsOf(S.st);
+  const badge3 = r.find(x => x.type === 'badge' && x.months >= 3), goodie = r.find(x => x.type === 'goodie');
+  return `<div class="stack">
+  <section class="hero"><h1>Fresh school meals, every day</h1>
+    <p style="margin:0">A fruit box and lunch cooked fresh each morning, with an optional healthy snack, delivered to your child’s school gate at the break time you choose.</p></section>
+  <div class="price-row">
+    <div class="price"><span class="small">Fruit box</span><b>${rupee(p.fruit)}</b><span class="small">per day</span></div>
+    <div class="price"><span class="small">Lunch</span><b>${rupee(p.lunch)}</b><span class="small">per day</span></div>
+    <div class="price"><span class="small">Snack (optional)</span><b>${rupee(p.snack)}</b><span class="small">per day</span></div>
+  </div>
+  <div class="card"><h2>How it works</h2>
+    <ol style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px">
+      <li>Sign in and add your child’s school, class, gate and break timings.</li>
+      <li>Pay for the month by UPI. Your payment becomes meal balance.</li>
+      <li>Only delivered days are deducted. Mark leave by 10 PM the day before and that day’s amount stays in your balance.</li>
+      <li>See the day’s menu by 7 AM and track each delivery.</li>
+    </ol></div>
+  ${badge3 || goodie ? `<div class="card"><h2>Loyalty rewards</h2><p style="margin:0">${badge3 ? `Stay ${badge3.months} months in a row to earn the <b>${esc(badge3.name)}</b> e-badge` : ''}${badge3 && goodie ? ', and continue to unlock a ' : ''}${goodie ? `<b>${esc(goodie.name)}</b>` : ''}.</p></div>` : ''}
+  <div class="card"><h2>Where we deliver</h2><p style="margin:0">${S.st.areas.map(esc).join(' · ')}, Lucknow</p></div>
+  <div class="card" id="login">${loginBox()}</div>
+  </div>`;
+}
+
+function loginBox() {
+  let h = '<h2>Sign in</h2>';
+  if (CONFIG.LOGIN.phone) {
+    h += S.otp
+      ? `<label class="field">Enter the 6-digit OTP<input id="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code"></label>
+         <button class="btn primary block" data-act="verifyotp">Verify and sign in</button>
+         <button class="btn small" data-act="resetotp">Change number</button>`
+      : `<label class="field">Mobile number<input id="ph" type="tel" inputmode="numeric" maxlength="10" placeholder="10-digit mobile number" autocomplete="tel-national"></label>
+         <button class="btn primary block" data-act="sendotp">Send OTP</button>`;
+  }
+  if (CONFIG.LOGIN.google) h += `<button class="btn outline block" data-act="google">Continue with Google</button>`;
+  return h + `<p class="small" style="margin:0">We use your details only to prepare and deliver meals.</p>`;
+}
+
+function home() {
+  if (!S.kids.length) return `<div class="card"><h2>Welcome!</h2>
+    <p style="margin:0">Add your child, or yourself if you’re school staff, to start a meal plan.</p>
+    <button class="btn primary" data-act="add">Add child or staff</button></div>`;
+  return `<div class="stack">${S.kids.map(kidCard).join('')}
+    <button class="btn outline" data-act="add">+ Add another child or staff</button>${paymentsList()}</div>`;
+}
+
+function kidCard(k) {
+  const rate = perDay(k, S.st), t = new Date(), tk = keyOf(t);
+  const del = S.deliveries.find(d => d.kidId === k.id && d.date === tk);
+  const off = S.offs[k.id]?.has(tk), serv = isServiceDay(k, t, S.holidays);
+  const status = k.status !== 'active' ? `<span class="tag warn">Plan ${esc(k.status)}</span>`
+    : !serv ? '<span class="tag off">No delivery today</span>' : off ? '<span class="tag off">Day off</span>'
+    : del ? '<span class="tag">Delivered</span>' : '<span class="tag warn">Preparing</span>';
+  const pend = pendingFor(k);
+  const rows = [['Fruit box', S.menu?.fruit], ['Lunch', S.menu?.lunch]].concat(k.snack ? [['Snack', S.menu?.snack]] : []);
+  const menu = S.menu ? rows.map(([l, v]) => `<div class="kv"><span>${l}</span><span>${esc(v || '—')}</span></div>`).join('')
+      + (S.menu.note ? `<p class="small" style="margin:0">${esc(S.menu.note)}</p>` : '')
+    : '<p class="small" style="margin:0">Today’s menu will be posted by 7 AM.</p>';
+  const st = streakOf(k), nx = nextReward(k, S.st);
+  const who = k.role === 'Student' ? `Class ${esc(k.cls)}${esc(k.section || '')}` : 'Staff';
+  return `<article class="card">
+    <div class="between"><div><h2>${esc(k.name)}</h2><span class="small">${esc(schoolName(k))} · ${who} · ${esc(k.gate)}</span></div>${status}</div>
+    <div class="between"><div><span class="small">Meal balance</span><div class="big">${rupee(k.balance)}</div>
+      <span class="small">${rupee(rate)} per day${pend ? ` · ${rupee(pend)} payment being verified` : ''}</span></div>
+      <button class="btn primary" data-act="pay" data-id="${k.id}">Pay / top up</button></div>
+    ${k.balance < rate * 3 ? '<div class="note">Balance is low. Top up to keep meals coming.</div>' : ''}
+    ${del ? `<p class="small" style="margin:0">Delivered today${del.at ? ' at ' + new Date(del.at.seconds * 1000).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' }) : ''}.</p>` : ''}
+    <div class="stack" style="gap:6px"><h3>Today, ${niceDate(t)}</h3>${menu}</div>
+    <div class="between"><div><span class="small">Rewards</span><div style="font-weight:800">${st} month streak</div>
+      <span class="small">${nx ? `${nx.months - st} more month${nx.months - st > 1 ? 's' : ''} to ${esc(nx.name)}` : 'All rewards unlocked!'}</span></div>
+      <button class="btn small outline" data-act="rewards" data-id="${k.id}">View rewards</button></div>
+    <div class="row"><button class="btn outline" data-act="cal" data-id="${k.id}">Calendar and leave</button>
+      <button class="btn" data-act="edit" data-id="${k.id}">Edit details</button></div>
+  </article>`;
+}
+
+function paymentsList() {
+  if (!S.payments.length) return '';
+  const name = id => S.kids.find(k => k.id === id)?.name || '';
+  return `<div class="card"><h2>Payments</h2>${S.payments.slice(0, 8).map(p => `<div class="kv"><span>${p.createdAt ? new Date(p.createdAt.seconds * 1000).toLocaleDateString('en-IN') : ''} · ${esc(name(p.kidId))}</span>
+    <span>${rupee(p.amount)} <span class="tag ${p.status === 'verified' ? '' : p.status === 'pending' ? 'warn' : 'off'}">${p.status === 'verified' ? 'Added to balance' : p.status === 'pending' ? 'Being verified' : 'Not received'}</span></span></div>`).join('')}</div>`;
+}
+
+function form(k) {
+  const st = S.st;
+  const v = k || { role: 'Student', saturday: true, sunday: false, snack: false, school: st.schools[0]?.name,
+    fruitSlot: '10:00–10:15', lunchSlot: '12:30–12:45', snackSlot: '15:00–15:15', phone: (S.user.phoneNumber || '').slice(-10) };
+  const slot = (id, val) => `<select id="${id}">${SLOTS.map(s => `<option ${s === val ? 'selected' : ''}>${s}</option>`).join('')}</select>`;
+  return `<form class="card" id="kidform" novalidate>
+    <h2>${k ? 'Edit details' : 'Add child or staff'}</h2>
+    <fieldset style="border:none;margin:0;padding:0"><legend style="font-weight:700;font-size:14px;margin-bottom:8px">Who is this meal for?</legend>
+      <div class="chips"><label class="chip"><input type="radio" name="role" value="Student" ${v.role === 'Student' ? 'checked' : ''}>Student</label>
+      <label class="chip"><input type="radio" name="role" value="Staff" ${v.role === 'Staff' ? 'checked' : ''}>Staff</label></div></fieldset>
+    <div class="grid2"><label class="field">Name<input id="f-name" autocomplete="off" value="${esc(v.name)}"></label>
+      <label class="field">Date of birth<input id="f-dob" type="date" value="${esc(v.dob)}"></label></div>
+    <div class="grid2"><label class="field">Parent’s name<input id="f-parent" autocomplete="name" value="${esc(v.parentName)}"></label>
+      <label class="field">Contact number (WhatsApp)<input id="f-phone" type="tel" inputmode="numeric" maxlength="10" value="${esc(v.phone)}"></label></div>
+    <label class="field">School or coaching centre<select id="f-school">
+      ${st.schools.map(s => `<option ${s.name === v.school ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+      <option value="Other" ${v.school === 'Other' ? 'selected' : ''}>Other (not in this list)</option></select></label>
+    <div id="other" class="stack" ${v.school === 'Other' ? '' : 'hidden'}>
+      <label class="field">School or coaching centre name<input id="f-oname" value="${esc(v.otherSchool)}"></label>
+      <label class="field">Address<input id="f-oaddr" value="${esc(v.otherAddress)}"></label>
+      <label class="field">Area<select id="f-area">${st.areas.map(a => `<option ${a === v.area ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select></label></div>
+    <div class="grid2" id="clsrow" ${v.role === 'Staff' ? 'hidden' : ''}>
+      <label class="field">Class<input id="f-cls" value="${esc(v.cls)}" placeholder="e.g. 3"></label>
+      <label class="field">Section<input id="f-sec" maxlength="3" value="${esc(v.section)}" placeholder="e.g. B"></label></div>
+    <label class="field">Order delivered at gate<input id="f-gate" value="${esc(v.gate)}" placeholder="e.g. Gate 2"></label>
+    <label class="field">Allergies or food notes (optional)<input id="f-allergy" value="${esc(v.allergies)}" placeholder="e.g. peanuts"></label>
+    <div class="card" style="background:var(--tint)"><h3>Meals and break timings</h3>
+      <p class="small" style="margin:0">Fruit box and lunch are included for complete nutrition.</p>
+      <div class="grid2"><label class="field">Fruit break${slot('f-fslot', v.fruitSlot)}</label><label class="field">Lunch break${slot('f-lslot', v.lunchSlot)}</label></div>
+      <label class="check"><input type="checkbox" id="f-snack" ${v.snack ? 'checked' : ''}> Add snack (+${rupee(st.prices.snack)} per day)</label>
+      <label class="field" id="snackrow" ${v.snack ? '' : 'hidden'}>Snack break${slot('f-sslot', v.snackSlot)}</label></div>
+    <div class="card" style="background:var(--tint)"><h3>Delivery days</h3>
+      <p class="small" style="margin:0">Monday to Friday are always included.</p>
+      <label class="check"><input type="checkbox" id="f-sat" ${v.saturday ? 'checked' : ''}> Saturday (untick if the school is closed on Saturdays)</label>
+      <label class="check"><input type="checkbox" id="f-sun" ${v.sunday ? 'checked' : ''}> Sunday</label></div>
+    ${k ? '' : `<label class="check"><input type="checkbox" id="f-consent"> I agree that Tummy Buddy may store these details, including date of birth, to deliver meals and send birthday wishes.</label>`}
+    <p class="small" id="f-err" role="alert" style="color:var(--bad);margin:0"></p>
+    <div class="row"><button class="btn primary" type="submit">${k ? 'Save changes' : 'Save and continue'}</button>
+      <button class="btn" type="button" data-act="home">Cancel</button></div>
+  </form>`;
+}
+
+function cal() {
+  const k = kid(), rate = perDay(k, S.st), base = new Date();
+  const m = new Date(base.getFullYear(), base.getMonth() + S.calOffset, 1);
+  const days = new Date(m.getFullYear(), m.getMonth() + 1, 0).getDate(), lead = (m.getDay() + 6) % 7;
+  let cells = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(d => `<div class="h">${d}</div>`).join('') + '<div></div>'.repeat(lead);
+  let planned = 0, offs = 0;
+  for (let i = 1; i <= days; i++) {
+    const d = new Date(m.getFullYear(), m.getMonth(), i), key = keyOf(d);
+    const serv = isServiceDay(k, d, S.holidays), hol = isHoliday(k, key), off = S.offs[k.id].has(key);
+    const done = S.deliveries.some(x => x.kidId === k.id && x.date === key), open = canChange(key);
+    let cls = '', lab = '';
+    if (done) { cls = 'done'; lab = 'Done'; }
+    else if (hol) { cls = 'hol'; lab = 'Holiday'; }
+    else if (!serv) { cls = 'none'; }
+    else if (off) { cls = 'off'; lab = 'Off'; offs++; }
+    else { cls = 'serv'; if (open) planned++; }
+    if (!open && !done) cls += ' past';
+    const can = serv && open && k.status === 'active';
+    cells += `<button type="button" class="${cls}" ${can ? `data-act="toggle" data-key="${key}" aria-pressed="${off}"` : 'disabled'}
+      aria-label="${niceDate(d)}${lab ? ', ' + lab : ''}${can ? (off ? ', tap to restore' : ', tap to mark off') : ''}">${i}${lab ? `<small>${lab}</small>` : ''}</button>`;
+  }
+  return `<div class="stack"><button class="btn small" data-act="home" style="align-self:flex-start">← Back</button>
+    <div class="card"><div class="between"><h2>${MONTHS[m.getMonth()]} ${m.getFullYear()}</h2>
+      <div class="row"><button class="btn small" data-act="calprev" ${S.calOffset <= 0 ? 'disabled' : ''} aria-label="Previous month">‹</button>
+      <button class="btn small" data-act="calnext" ${S.calOffset >= 3 ? 'disabled' : ''} aria-label="Next month">›</button></div></div>
+      <p class="small" style="margin:0">Tap a day to mark ${esc(k.name)} off. Changes close at 10 PM the day before. Off days stay in your balance.</p>
+      <div class="cal">${cells}</div>
+      <div class="legend"><span class="tag">Done: delivered</span><span class="tag off">Off: leave</span><span class="tag warn">Holiday</span></div>
+      <div class="kv"><span>Upcoming meal days this month</span><span>${planned}</span></div>
+      <div class="kv"><span>Leave days this month</span><span>${offs} · ${rupee(offs * rate)} saved</span></div></div>
+    <form class="card" id="rangeform"><h3>Mark a longer leave</h3>
+      <div class="grid2"><label class="field">From<input type="date" id="r-from"></label><label class="field">To<input type="date" id="r-to"></label></div>
+      <button class="btn outline" type="submit">Mark these days off</button></form></div>`;
+}
+
+function countDays(k, y, mo, fromNow) {
+  const end = new Date(y, mo + 1, 0).getDate(); let n = 0;
+  for (let i = 1; i <= end; i++) {
+    const d = new Date(y, mo, i), key = keyOf(d);
+    if (fromNow && !canChange(key)) continue;
+    if (isServiceDay(k, d, S.holidays) && !S.offs[k.id].has(key)) n++;
+  }
+  return n;
+}
+
+function pay() {
+  const k = kid(), rate = perDay(k, S.st), now = new Date(), y = now.getFullYear(), mo = now.getMonth();
+  const rem = countDays(k, y, mo, true), nxt = countDays(k, y, mo + 1, false);
+  const days = S.payPlan === 'this' ? rem : rem + nxt, pend = pendingFor(k);
+  const due = Math.max(0, days * rate - (k.balance || 0) - pend);
+  const nm = MONTHS[(mo + 1) % 12];
+  return `<div class="stack"><button class="btn small" data-act="home" style="align-self:flex-start">← Back</button>
+    <div class="card"><h2>Pay for ${esc(k.name)}</h2>
+      <fieldset style="border:none;margin:0;padding:0"><legend class="sr">Plan period</legend><div class="stack" style="gap:8px">
+        <label class="chip"><input type="radio" name="plan" value="this" ${S.payPlan === 'this' ? 'checked' : ''}>Rest of ${MONTHS[mo]} (${rem} days)</label>
+        <label class="chip"><input type="radio" name="plan" value="next" ${S.payPlan === 'next' ? 'checked' : ''}>Rest of ${MONTHS[mo]} + all of ${nm} (${rem + nxt} days)</label></div></fieldset>
+      <div class="kv"><span>${days} days × ${rupee(rate)}</span><span>${rupee(days * rate)}</span></div>
+      <div class="kv"><span>Current balance</span><span>−${rupee(k.balance || 0)}</span></div>
+      ${pend ? `<div class="kv"><span>Payment being verified</span><span>−${rupee(pend)}</span></div>` : ''}
+      <div class="kv" style="font-size:18px"><span>Amount to pay</span><span>${rupee(due)}</span></div>
+      <p class="small" style="margin:0">Leave days and holidays are already left out. Any unused amount stays in your balance.</p></div>
+    <div class="card"><h3>1. Pay by UPI</h3>
+      <label class="field">Amount (₹)<input id="p-amt" type="number" min="1" step="1" value="${due}"></label>
+      <button class="btn primary block" data-act="upi">Open UPI app (PhonePe, GPay, Paytm…)</button>
+      <p class="small" style="margin:0">On a computer, pay to UPI ID <b>${esc(S.st.upiId)}</b> from any UPI app.</p>
+      <h3>2. Confirm your payment</h3>
+      <label class="field">12-digit UPI reference (UTR)<input id="p-utr" inputmode="numeric" maxlength="12" placeholder="Find it in your UPI app’s payment details"></label>
+      <p class="small" id="p-err" role="alert" style="color:var(--bad);margin:0"></p>
+      <button class="btn outline block" data-act="submitpay">I’ve paid, add to my balance</button></div></div>`;
+}
+
+function rewardsView() {
+  const k = kid(), st = streakOf(k), given = new Set(k.rewardsGiven || []);
+  const items = rewardsOf(S.st).map(r => {
+    const got = st >= r.months, left = r.months - st;
+    if (r.type === 'badge') return `<div class="card" style="align-items:center;text-align:center">
+      <div style="width:150px;${got ? '' : 'filter:grayscale(1);opacity:.45'}" class="badge">${badgeSVG(r.name, k.name, r.months)}</div>
+      <h3>${esc(r.name)}</h3><span class="small">${r.months} month${r.months > 1 ? 's' : ''} in a row</span>
+      ${got ? `<button class="btn small outline" data-act="badge" data-m="${r.months}" data-n="${esc(r.name)}">Download badge</button>` : `<span class="tag warn">${left} more month${left > 1 ? 's' : ''}</span>`}</div>`;
+    return `<div class="card" style="align-items:center;text-align:center">
+      <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="var(--orange)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12v9H4v-9M2 7h20v5H2zM12 21V7M12 7c-2-4-7-4-7-1 0 1 1 1 7 1M12 7c2-4 7-4 7-1 0 1-1 1-7 1"/></svg><h3>${esc(r.name)}</h3><span class="small">Continue to month ${r.months}</span>
+      ${given.has(rewardId(r)) ? '<span class="tag">Received</span>' : got ? '<span class="tag">Unlocked! Coming with a delivery soon</span>' : `<span class="tag warn">${left} more month${left > 1 ? 's' : ''}</span>`}</div>`;
+  }).join('');
+  return `<div class="stack"><button class="btn small" data-act="home" style="align-self:flex-start">← Back</button>
+    <div class="card"><h2>${esc(k.name)}’s rewards</h2><div class="big">${st} month${st === 1 ? '' : 's'}</div>
+      <p class="small" style="margin:0">Months in a row with Tummy Buddy meals. A month with no deliveries resets the streak.</p></div>
+    <div class="grid2">${items}</div></div>`;
+}
+
+function render(focus) {
+  header();
+  const v = $('#view');
+  if (!S.user) v.innerHTML = landing();
+  else if (S.view === 'form') v.innerHTML = form(S.kidId ? kid() : null);
+  else if (S.view === 'cal') v.innerHTML = cal();
+  else if (S.view === 'pay') v.innerHTML = pay();
+  else if (S.view === 'rewards') v.innerHTML = rewardsView();
+  else v.innerHTML = home();
+  if (focus) { v.focus({ preventScroll: true }); window.scrollTo(0, 0); }
+}
+const go = (view, id = null) => { S.view = view; S.kidId = id; render(true); };
+
+// ---------------- actions ----------------
+async function toggleOff(key) {
+  const k = kid(), set = S.offs[k.id], ref = F.doc(db, 'kids', k.id, 'offs', key), rate = perDay(k, S.st);
+  if (!canChange(key)) return toast('Changes for this day closed at 10 PM the day before.');
+  if (set.has(key)) { await F.deleteDoc(ref); set.delete(key); toast('Day restored. A meal will be delivered.'); }
+  else {
+    await F.setDoc(ref, { date: key, dateTs: F.Timestamp.fromDate(fromKey(key)), at: F.serverTimestamp(), by: 'parent' });
+    set.add(key); toast(`Day off saved. ${rupee(rate)} stays in your balance.`);
+  }
+  render();
+}
+
+async function saveKid(e) {
+  e.preventDefault();
+  const val = id => ($('#' + id)?.value || '').trim(), chk = id => !!$('#' + id)?.checked;
+  const role = document.querySelector('input[name=role]:checked')?.value || 'Student';
+  const d = {
+    role, name: val('f-name'), dob: val('f-dob'), parentName: val('f-parent'), phone: val('f-phone').replace(/\D/g, ''),
+    school: val('f-school'), otherSchool: val('f-oname'), otherAddress: val('f-oaddr'), area: val('f-area'),
+    cls: role === 'Student' ? val('f-cls') : '', section: role === 'Student' ? val('f-sec').toUpperCase() : '',
+    gate: val('f-gate'), allergies: val('f-allergy'), snack: chk('f-snack'),
+    fruitSlot: val('f-fslot'), lunchSlot: val('f-lslot'), snackSlot: chk('f-snack') ? val('f-sslot') : '',
+    saturday: chk('f-sat'), sunday: chk('f-sun')
+  };
+  if (d.school !== 'Other') { d.otherSchool = ''; d.otherAddress = ''; d.area = S.st.schools.find(s => s.name === d.school)?.area || ''; }
+  const err = !d.name ? 'Please enter the name.' : !d.dob ? 'Please enter the date of birth.' : !d.parentName ? 'Please enter the parent’s name.'
+    : !/^[6-9]\d{9}$/.test(d.phone) ? 'Please enter a 10-digit mobile number.'
+    : d.school === 'Other' && (!d.otherSchool || !d.otherAddress) ? 'Please enter the school name and address.'
+    : role === 'Student' && !d.cls ? 'Please enter the class.' : !d.gate ? 'Please enter the delivery gate.'
+    : !S.kidId && !chk('f-consent') ? 'Please tick the consent box to continue.' : '';
+  if (err) { $('#f-err').textContent = err; return; }
+  const btn = e.target.querySelector('[type=submit]'); btn.disabled = true;
+  try {
+    if (S.kidId) await F.updateDoc(F.doc(db, 'kids', S.kidId), d);
+    else await F.addDoc(F.collection(db, 'kids'), { ...d, ownerUid: S.user.uid, balance: 0, status: 'active',
+      activeMonths: [], rewardsGiven: [], createdAt: F.serverTimestamp(), consentAt: F.serverTimestamp() });
+    await loadAll(); toast('Saved'); go('home');
+  } catch (x) { btn.disabled = false; $('#f-err').textContent = friendlyError(x); }
+}
+
+async function markRange(e) {
+  e.preventDefault();
+  const a = $('#r-from').value, b = $('#r-to').value;
+  if (!a || !b || b < a) return toast('Choose a start and end date.');
+  const k = kid(); let n = 0;
+  for (let d = fromKey(a); keyOf(d) <= b; d = addDays(d, 1)) {
+    const key = keyOf(d);
+    if (!canChange(key) || !isServiceDay(k, d, S.holidays) || S.offs[k.id].has(key)) continue;
+    await F.setDoc(F.doc(db, 'kids', k.id, 'offs', key), { date: key, dateTs: F.Timestamp.fromDate(d), at: F.serverTimestamp(), by: 'parent' });
+    S.offs[k.id].add(key); n++;
+  }
+  toast(n ? `${n} day${n > 1 ? 's' : ''} marked off. ${rupee(n * perDay(k, S.st))} stays in your balance.` : 'No open meal days in that range.');
+  render();
+}
+
+async function submitPay() {
+  const k = kid(), amt = Math.round(Number($('#p-amt').value)), utr = $('#p-utr').value.replace(/\D/g, '');
+  if (!(amt > 0)) return ($('#p-err').textContent = 'Enter the amount you paid.');
+  if (!/^\d{12}$/.test(utr)) return ($('#p-err').textContent = 'Enter the 12-digit UPI reference from your UPI app.');
+  await F.addDoc(F.collection(db, 'payments'), { ownerUid: S.user.uid, kidId: k.id, kidName: k.name, parentName: k.parentName,
+    phone: k.phone, amount: amt, utr, plan: S.payPlan, status: 'pending', createdAt: F.serverTimestamp() });
+  await loadAll();
+  toast('Thank you! We’ll add it to your balance after checking.');
+  go('home');
+}
+
+const actions = {
+  signout: () => A.signOut(auth),
+  google: () => A.signInWithPopup(auth, new A.GoogleAuthProvider()),
+  sendotp: async () => {
+    const ph = ($('#ph').value || '').replace(/\D/g, '');
+    if (!/^[6-9]\d{9}$/.test(ph)) return toast('Enter a 10-digit mobile number.');
+    window.tbVerifier = window.tbVerifier || new A.RecaptchaVerifier(auth, 'recaptcha', { size: 'invisible' });
+    S.otp = await A.signInWithPhoneNumber(auth, '+91' + ph, window.tbVerifier);
+    $('#login').innerHTML = loginBox(); toast('OTP sent');
+  },
+  verifyotp: () => S.otp.confirm(($('#otp').value || '').trim()),
+  resetotp: () => { S.otp = null; $('#login').innerHTML = loginBox(); },
+  home: () => go('home'),
+  add: () => go('form'),
+  edit: el => go('form', el.dataset.id),
+  cal: el => { S.calOffset = 0; go('cal', el.dataset.id); },
+  calprev: () => { S.calOffset--; render(); },
+  calnext: () => { S.calOffset++; render(); },
+  toggle: el => toggleOff(el.dataset.key),
+  pay: el => { S.payPlan = 'this'; go('pay', el.dataset.id); },
+  upi: () => {
+    const amt = Math.round(Number($('#p-amt').value));
+    if (!(amt > 0)) return toast('Enter an amount first.');
+    location.href = upiLink(S.st, amt, `Tummy Buddy ${kid().name}`);
+  },
+  submitpay: submitPay,
+  rewards: el => go('rewards', el.dataset.id),
+  badge: el => downloadBadge(el.dataset.n, kid().name, Number(el.dataset.m))
+};
+
+document.addEventListener('click', async e => {
+  const el = e.target.closest('[data-act]'); if (!el || el.disabled || S.busy) return;
+  S.busy = true;
+  try { await actions[el.dataset.act]?.(el); } catch (x) { toast(friendlyError(x)); }
+  finally { S.busy = false; }
+});
+document.addEventListener('submit', e => {
+  if (e.target.id === 'kidform') saveKid(e);
+  if (e.target.id === 'rangeform') markRange(e).catch(x => toast(friendlyError(x)));
+});
+document.addEventListener('change', e => {
+  const t = e.target;
+  if (t.name === 'role') $('#clsrow').hidden = t.value === 'Staff';
+  if (t.id === 'f-school') $('#other').hidden = t.value !== 'Other';
+  if (t.id === 'f-snack') $('#snackrow').hidden = !t.checked;
+  if (t.name === 'plan') { S.payPlan = t.value; render(); }
+});
+
+A.onAuthStateChanged(auth, async user => {
+  S.user = user; S.otp = null;
+  try {
+    if (!user) { S.st = await loadSettings().catch(() => CONFIG.DEFAULTS); render(true); return; }
+    await loadAll(); go('home');
+  } catch (x) { $('#view').innerHTML = `<div class="card"><p style="margin:0">${esc(friendlyError(x))}</p></div>`; }
+});
+</script>
+</body>
+</html>

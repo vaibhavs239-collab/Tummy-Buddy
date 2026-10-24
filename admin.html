@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Tummy Buddy – Admin</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@700;800&family=Nunito+Sans:wght@400;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="wrap wide">
+  <header class="top" id="top"></header>
+  <nav class="tabs" id="tabs" aria-label="Admin sections" hidden></nav>
+  <main id="view" tabindex="-1"><p class="center muted">Loading…</p></main>
+</div>
+
+<script type="module">
+import { A, F, auth, db, CONFIG, esc, rupee, keyOf, fromKey, addDays, niceDate, loadSettings, perDay, schoolName,
+  isServiceDay, toast, waLink, smsLink, logo, friendlyError, slug, MONTHS, monthKey, streakOf, rewardsOf, rewardId } from './common.js';
+
+const $ = s => document.querySelector(s);
+const TABS = [['today', 'Today'], ['menu', 'Menu'], ['payments', 'Payments'], ['customers', 'Customers'],
+  ['holidays', 'Holidays'], ['rewards', 'Rewards'], ['birthdays', 'Birthdays'], ['settings', 'Settings']];
+const S = { user: null, st: CONFIG.DEFAULTS, tab: 'today', kids: [], holidays: [], day: keyOf(new Date()),
+  dayData: null, payments: [], search: '', busy: false };
+const kidById = id => S.kids.find(k => k.id === id);
+const first = n => String(n || '').split(' ')[0];
+
+// ---------------- data ----------------
+async function loadBase() {
+  S.st = await loadSettings();
+  const [kq, hq] = await Promise.all([
+    F.getDocs(F.collection(db, 'kids')),
+    F.getDocs(F.query(F.collection(db, 'holidays'), F.where('date', '>=', keyOf(addDays(new Date(), -45)))))
+  ]);
+  S.kids = kq.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => a.name.localeCompare(b.name));
+  S.holidays = hq.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => a.date.localeCompare(b.date));
+}
+
+async function loadDay() {
+  const key = S.day, d = fromKey(key);
+  const [offs, dq, mq] = await Promise.all([
+    Promise.all(S.kids.map(k => F.getDoc(F.doc(db, 'kids', k.id, 'offs', key)))),
+    F.getDocs(F.query(F.collection(db, 'deliveries'), F.where('date', '==', key))),
+    F.getDoc(F.doc(db, 'menus', key))
+  ]);
+  const delivered = new Map(dq.docs.map(x => [x.data().kidId, x.data()]));
+  const offSet = new Set(S.kids.filter((k, i) => offs[i].exists()).map(k => k.id));
+  const list = S.kids.filter(k => k.status === 'active' && isServiceDay(k, d, S.holidays) && !offSet.has(k.id));
+  S.dayData = { key, list, delivered, offCount: S.kids.filter(k => k.status === 'active' && offSet.has(k.id)).length, menu: mq.exists() ? mq.data() : null };
+}
+
+async function loadPayments() {
+  const [pq, vq] = await Promise.all([
+    F.getDocs(F.query(F.collection(db, 'payments'), F.where('status', '==', 'pending'))),
+    F.getDocs(F.query(F.collection(db, 'payments'), F.where('status', '==', 'verified')))
+  ]);
+  const map = q => q.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+  S.payments = { pending: map(pq), verified: map(vq).slice(0, 30) };
+}
+
+// ---------------- message templates (free: opens WhatsApp / SMS with text ready) ----------------
+const msg = {
+  delivered: k => `Hi ${first(k.parentName)}, ${first(k.name)}’s Tummy Buddy tiffin has been delivered at ${k.gate} today. Balance: ${rupee((k.balance || 0))}. Have a healthy day!`,
+  paid: (k, amt) => `Hi ${first(k.parentName)}, we’ve received ${rupee(amt)} for ${first(k.name)}. New Tummy Buddy balance: ${rupee((k.balance || 0) + amt)}. Thank you!`,
+  low: k => `Hi ${first(k.parentName)}, ${first(k.name)}’s Tummy Buddy balance is ${rupee(k.balance)}. Please top up in the app to keep meals coming.`,
+  bday: k => `Happy birthday, ${first(k.name)}! Wishing you a joyful year from all of us at Tummy Buddy. A small surprise is coming with your tiffin!`,
+  reward: (k, r) => `Congratulations ${first(k.name)}! You’ve completed ${r.months} months with Tummy Buddy and unlocked: ${r.name}. Thank you for staying with us!`
+};
+const msgButtons = (k, text) => `<a class="btn small" target="_blank" rel="noopener" href="${waLink(k.phone, text)}">WhatsApp</a>
+  <a class="btn small" href="${smsLink(k.phone, text)}">SMS</a>`;
+
+// ---------------- views ----------------
+function header() {
+  $('#top').innerHTML = `<div class="brand">${logo(40)}<span><span class="t">Tummy</span> <span class="b">Buddy</span> <span class="small">Admin</span></span></div>`
+    + (S.user ? `<button class="btn small" data-act="signout">Sign out</button>` : '');
+  const t = $('#tabs');
+  t.hidden = !S.user || !CONFIG.ADMIN_EMAILS.includes(S.user.email);
+  t.innerHTML = TABS.map(([k, l]) => `<button data-act="tab" data-tab="${k}" ${S.tab === k ? 'aria-current="page"' : ''}>${l}</button>`).join('');
+}
+
+function todayView() {
+  const D = S.dayData, d = fromKey(D.key);
+  const n = f => D.list.filter(f).length;
+  const groups = {};
+  D.list.forEach(k => { (groups[schoolName(k)] ||= []).push(k); });
+  const tables = Object.entries(groups).sort().map(([school, ks]) => {
+    ks.sort((a, b) => (a.gate || '').localeCompare(b.gate || '') || (a.fruitSlot || '').localeCompare(b.fruitSlot || '') || String(a.cls).localeCompare(String(b.cls), undefined, { numeric: true }));
+    const left = ks.filter(k => !D.delivered.has(k.id)).length;
+    return `<section class="card"><div class="between"><h2>${esc(school)}</h2><div class="row">
+      <span class="tag ${left ? 'warn' : ''}">${ks.length - left} of ${ks.length} delivered</span>
+      ${left ? `<button class="btn small outline noprint" data-act="deliverall" data-school="${esc(school)}">Mark all delivered</button>` : ''}</div></div>
+      <div class="scroll"><table><thead><tr><th>Name</th><th>Class</th><th>Gate</th><th>Fruit</th><th>Lunch</th><th>Snack</th><th>Notes</th><th>Balance</th><th class="noprint">Delivery</th></tr></thead><tbody>
+      ${ks.map(k => { const done = D.delivered.get(k.id), rate = perDay(k, S.st); return `<tr>
+        <td><b>${esc(k.name)}</b>${k.role === 'Staff' ? ' <span class="tag">Staff</span>' : ''}</td>
+        <td>${esc(k.cls)}${esc(k.section || '')}</td><td>${esc(k.gate)}</td><td>${esc(k.fruitSlot)}</td><td>${esc(k.lunchSlot)}</td>
+        <td>${k.snack ? esc(k.snackSlot) : '—'}</td><td class="allergy">${esc(k.allergies || '')}</td>
+        <td>${rupee(k.balance)}${k.balance < rate ? ' <span class="tag off">Low</span>' : ''}</td>
+        <td class="noprint"><div class="row">${done
+          ? `<span class="tag">Delivered</span>${msgButtons(k, msg.delivered(k))}<button class="btn small" data-act="undeliver" data-id="${k.id}">Undo</button>`
+          : `<button class="btn small primary" data-act="deliver" data-id="${k.id}">Mark delivered</button>`}</div></td></tr>`; }).join('')}
+      </tbody></table></div></section>`;
+  }).join('');
+  const menu = D.menu ? `${esc(D.menu.fruit || '—')} · ${esc(D.menu.lunch || '—')} · ${esc(D.menu.snack || '—')}` : '<span class="tag warn">Menu not posted yet</span>';
+  return `<div class="stack">
+    <div class="card noprint"><div class="between"><label class="field" style="max-width:220px">Date<input type="date" id="daypick" value="${D.key}"></label>
+      <div class="row"><button class="btn" data-act="print">Print delivery list</button></div></div>
+      <div class="small">Menu: ${menu}</div></div>
+    <h1>${niceDate(d)}</h1>
+    <div class="counts">
+      <div class="count"><span class="small">Fruit boxes</span><b>${D.list.length}</b></div>
+      <div class="count"><span class="small">Lunches</span><b>${D.list.length}</b></div>
+      <div class="count"><span class="small">Snacks</span><b>${n(k => k.snack)}</b></div>
+      <div class="count"><span class="small">On leave today</span><b>${D.offCount}</b></div></div>
+    ${tables || '<div class="card"><p style="margin:0">No deliveries for this day.</p></div>'}</div>`;
+}
+
+function menuView() {
+  return `<form class="card" id="menuform" style="max-width:640px"><h2>Daily menu</h2>
+    <p class="small" style="margin:0">Post by 7 AM. Parents see it in their app straight away.</p>
+    <label class="field">Date<input type="date" id="m-date" value="${S.day}"></label>
+    <label class="field">Fruit box<input id="m-fruit" placeholder="e.g. Apple and pomegranate cup"></label>
+    <label class="field">Lunch<input id="m-lunch" placeholder="e.g. Paneer matar, 3 rotis, moong dal"></label>
+    <label class="field">Snack<input id="m-snack" placeholder="e.g. Sprout chaat"></label>
+    <label class="field">Note for parents (optional)<input id="m-note" placeholder="e.g. Today’s special: kheer"></label>
+    <button class="btn primary" type="submit">Save menu</button></form>`;
+}
+
+function paymentsView() {
+  const P = S.payments;
+  const row = p => { const k = kidById(p.kidId); return `<tr><td>${p.createdAt ? new Date(p.createdAt.seconds * 1000).toLocaleString('en-IN') : ''}</td>
+    <td><b>${esc(p.kidName)}</b><br><span class="small">${esc(p.parentName)} · ${esc(p.phone)}</span></td><td>${esc(p.utr)}</td>`; };
+  return `<div class="stack"><section class="card"><h2>Waiting for verification (${P.pending.length})</h2>
+    <p class="small" style="margin:0">Match each UTR in your UPI app or bank statement before verifying. Verifying adds the amount to the child’s balance.</p>
+    <div class="scroll"><table><thead><tr><th>Received</th><th>Child / parent</th><th>UTR</th><th>Amount (₹)</th><th>Action</th></tr></thead><tbody>
+    ${P.pending.map(p => `${row(p)}<td><input type="number" min="1" id="amt-${p.id}" value="${p.amount}" aria-label="Amount received" style="width:110px;min-height:40px;border:1.5px solid var(--line);border-radius:10px;padding:0 8px;background:var(--surface)"></td>
+      <td><div class="row"><button class="btn small primary" data-act="verify" data-id="${p.id}">Verify</button><button class="btn small" data-act="reject" data-id="${p.id}">Not received</button></div></td></tr>`).join('')
+      || '<tr><td colspan="5">Nothing waiting.</td></tr>'}</tbody></table></div></section>
+    <section class="card"><h2>Recently verified</h2><div class="scroll"><table><thead><tr><th>Received</th><th>Child / parent</th><th>UTR</th><th>Amount</th></tr></thead><tbody>
+    ${P.verified.map(p => `${row(p)}<td>${rupee(p.amount)}</td></tr>`).join('') || '<tr><td colspan="4">None yet.</td></tr>'}</tbody></table></div></section></div>`;
+}
+
+function customersView() {
+  const q = S.search.toLowerCase();
+  const ks = S.kids.filter(k => !q || [k.name, k.parentName, k.phone, schoolName(k)].join(' ').toLowerCase().includes(q));
+  const active = S.kids.filter(k => k.status === 'active');
+  const totalBal = S.kids.reduce((a, k) => a + (k.balance || 0), 0);
+  return `<div class="stack"><div class="counts">
+      <div class="count"><span class="small">Active</span><b>${active.length}</b></div>
+      <div class="count"><span class="small">Daily value</span><b>${rupee(active.reduce((a, k) => a + perDay(k, S.st), 0))}</b></div>
+      <div class="count"><span class="small">Balances held</span><b>${rupee(totalBal)}</b></div>
+      <div class="count"><span class="small">Low balance</span><b>${active.filter(k => k.balance < perDay(k, S.st) * 3).length}</b></div></div>
+    <label class="field noprint" style="max-width:420px">Search name, parent, phone or school<input id="search" value="${esc(S.search)}"></label>
+    <div class="card"><div class="scroll"><table><thead><tr><th>Name</th><th>School</th><th>Parent</th><th>Plan</th><th>Balance</th><th>Status</th><th>Actions</th></tr></thead><tbody>
+    ${ks.map(k => { const rate = perDay(k, S.st); return `<tr>
+      <td><b>${esc(k.name)}</b><br><span class="small">${k.role === 'Student' ? 'Class ' + esc(k.cls) + esc(k.section || '') : 'Staff'} · ${esc(k.gate)}</span></td>
+      <td>${esc(schoolName(k))}${k.school === 'Other' ? `<br><span class="small">${esc(k.otherAddress)}, ${esc(k.area)}</span>` : ''}</td>
+      <td>${esc(k.parentName)}<br><span class="small">${esc(k.phone)}</span></td>
+      <td>${rupee(rate)}/day<br><span class="small">${k.snack ? 'With snack' : 'Fruit + lunch'} · ${k.saturday ? 'Sat' : 'No Sat'}${k.sunday ? ' · Sun' : ''}</span></td>
+      <td>${rupee(k.balance)}${k.balance < rate * 3 ? ' <span class="tag off">Low</span>' : ''}</td>
+      <td><select data-status="${k.id}" aria-label="Status for ${esc(k.name)}" style="min-height:40px;border-radius:10px;border:1.5px solid var(--line);background:var(--surface)">
+        ${['active', 'paused', 'ended'].map(s => `<option ${k.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></td>
+      <td><div class="row"><button class="btn small" data-act="adjust" data-id="${k.id}">Adjust balance</button>
+        ${k.balance < rate * 3 ? msgButtons(k, msg.low(k)) : `<a class="btn small" target="_blank" rel="noopener" href="${waLink(k.phone, '')}">WhatsApp</a>`}</div></td></tr>`; }).join('')
+      || '<tr><td colspan="7">No customers yet.</td></tr>'}</tbody></table></div></div></div>`;
+}
+
+function holidaysView() {
+  const today = keyOf(new Date());
+  const up = S.holidays.filter(h => h.date >= today);
+  return `<div class="stack"><form class="card" id="holform" style="max-width:640px"><h2>Add holiday</h2>
+    <p class="small" style="margin:0">No delivery and no charge on these days. Parents see them in their calendar.</p>
+    <div class="grid2"><label class="field">From<input type="date" id="h-from"></label><label class="field">To<input type="date" id="h-to"></label></div>
+    <label class="field">For<select id="h-school"><option value="ALL">All schools (kitchen closed)</option>
+      ${[...new Set(S.st.schools.map(s => s.name).concat(S.kids.filter(k => k.school === 'Other').map(schoolName)))].map(n => `<option>${esc(n)}</option>`).join('')}</select></label>
+    <label class="field">Reason<input id="h-note" placeholder="e.g. Diwali break"></label>
+    <button class="btn primary" type="submit">Save holiday</button></form>
+    <div class="card"><h2>Upcoming holidays</h2>${up.map(h => `<div class="between"><span><b>${niceDate(fromKey(h.date))}</b> · ${esc(h.school === 'ALL' ? 'All schools' : h.school)} · ${esc(h.note)}</span>
+      <button class="btn small" data-act="delhol" data-id="${h.id}">Remove</button></div>`).join('') || '<p class="small" style="margin:0">None.</p>'}</div></div>`;
+}
+
+function rewardsView() {
+  const rs = rewardsOf(S.st);
+  const due = [], board = S.kids.filter(k => k.status === 'active').map(k => ({ k, s: streakOf(k) })).sort((a, b) => b.s - a.s);
+  board.forEach(({ k, s }) => rs.filter(r => r.type === 'goodie' && s >= r.months && !(k.rewardsGiven || []).includes(rewardId(r))).forEach(r => due.push({ k, r })));
+  return `<div class="stack"><section class="card"><h2>Goodies to hand over (${due.length})</h2>
+    <p class="small" style="margin:0">Children who have reached a goodie milestone. Add the treat to their tiffin, then mark it given.</p>
+    ${due.map(({ k, r }) => `<div class="between"><span><b>${esc(k.name)}</b> · ${esc(schoolName(k))} · ${esc(r.name)} (${r.months} months)</span>
+      <div class="row">${msgButtons(k, msg.reward(k, r))}<button class="btn small primary" data-act="given" data-id="${k.id}" data-r="${rewardId(r)}">Mark given</button></div></div>`).join('') || '<p class="small" style="margin:0">None due right now.</p>'}</section>
+    <section class="card"><h2>Streaks</h2><div class="scroll"><table><thead><tr><th>Name</th><th>School</th><th>Months in a row</th><th>Badges earned</th></tr></thead><tbody>
+    ${board.map(({ k, s }) => `<tr><td>${esc(k.name)}</td><td>${esc(schoolName(k))}</td><td><b>${s}</b></td>
+      <td>${rs.filter(r => r.type === 'badge' && s >= r.months).map(r => `<span class="tag">${esc(r.name)}</span>`).join(' ') || '—'}</td></tr>`).join('') || '<tr><td colspan="4">No active customers.</td></tr>'}
+    </tbody></table></div><p class="small" style="margin:0">A month counts when at least one tiffin is delivered in it. Parents download their e-badges from the app.</p></section></div>`;
+}
+
+function birthdaysView() {
+  const now = new Date(); now.setHours(0, 0, 0, 0);
+  const list = S.kids.filter(k => k.dob && k.status !== 'ended').map(k => {
+    const [y, m, d] = k.dob.split('-').map(Number);
+    let next = new Date(now.getFullYear(), m - 1, d); if (next < now) next = new Date(now.getFullYear() + 1, m - 1, d);
+    return { k, next, age: next.getFullYear() - y, inDays: Math.round((next - now) / 864e5) };
+  }).filter(x => x.inDays <= 45).sort((a, b) => a.inDays - b.inDays);
+  return `<div class="card"><h2>Birthdays in the next 45 days</h2>
+    ${list.map(({ k, next, age, inDays }) => `<div class="between"><span><b>${esc(k.name)}</b> turns ${age} on ${niceDate(next)} ${inDays === 0 ? '<span class="tag">Today</span>' : `<span class="small">(in ${inDays} days)</span>`}<br>
+      <span class="small">${esc(schoolName(k))} · ${esc(k.gate)}</span></span><div class="row">${msgButtons(k, msg.bday(k))}</div></div>`).join('') || '<p class="small" style="margin:0">No birthdays coming up.</p>'}</div>`;
+}
+
+function settingsView() {
+  const st = S.st, p = st.prices;
+  return `<form class="card" id="setform" style="max-width:720px"><h2>Settings</h2>
+    <div class="grid2"><label class="field">Fruit box price (₹/day)<input type="number" id="s-fruit" value="${p.fruit}"></label>
+      <label class="field">Lunch price (₹/day)<input type="number" id="s-lunch" value="${p.lunch}"></label>
+      <label class="field">Snack price (₹/day)<input type="number" id="s-snack" value="${p.snack}"></label>
+      <label class="field">UPI ID for payments<input id="s-upi" value="${esc(st.upiId)}"></label>
+      <label class="field">Name shown in UPI apps<input id="s-payee" value="${esc(st.payeeName)}"></label>
+      <label class="field">Your WhatsApp (91 + number)<input id="s-wa" value="${esc(st.whatsapp)}"></label></div>
+    <label class="field">Service areas (comma separated)<input id="s-areas" value="${esc(st.areas.join(', '))}"></label>
+    <label class="field">Schools: one per line as Name | Area<textarea id="s-schools">${esc(st.schools.map(s => `${s.name} | ${s.area}`).join('\n'))}</textarea></label>
+    <label class="field">Rewards: one per line as Months | badge or goodie | Name<textarea id="s-rewards">${esc(rewardsOf(st).map(r => `${r.months} | ${r.type} | ${r.name}`).join('\n'))}</textarea></label>
+    <p class="small" style="margin:0">Price changes apply to future deliveries. Balances already paid are not changed.</p>
+    <button class="btn primary" type="submit">Save settings</button></form>`;
+}
+
+function render(focus) {
+  header();
+  const v = $('#view');
+  if (!S.user) v.innerHTML = `<div class="card" style="max-width:480px;margin:40px auto"><h2>Owner sign in</h2>
+      <button class="btn primary block" data-act="google">Sign in with Google</button></div>`;
+  else if (!CONFIG.ADMIN_EMAILS.includes(S.user.email)) v.innerHTML = `<div class="card" style="max-width:480px;margin:40px auto">
+      <h2>Not authorised</h2><p style="margin:0">${esc(S.user.email)} is not an admin account.</p></div>`;
+  else v.innerHTML = { today: todayView, menu: menuView, payments: paymentsView, customers: customersView,
+    holidays: holidaysView, rewards: rewardsView, birthdays: birthdaysView, settings: settingsView }[S.tab]();
+  if (S.tab === 'menu' && S.user) fillMenu();
+  if (focus) v.focus({ preventScroll: true });
+}
+
+async function fillMenu() {
+  const key = $('#m-date')?.value; if (!key) return;
+  const m = await F.getDoc(F.doc(db, 'menus', key)); const d = m.exists() ? m.data() : {};
+  ['fruit', 'lunch', 'snack', 'note'].forEach(f => { const el = $('#m-' + f); if (el) el.value = d[f] || ''; });
+}
+
+async function openTab(tab) {
+  S.tab = tab;
+  if (tab === 'today') await loadDay();
+  if (tab === 'payments') await loadPayments();
+  render(true);
+}
+
+// ---------------- actions ----------------
+async function deliver(k) {
+  const key = S.day, rate = perDay(k, S.st), dref = F.doc(db, 'deliveries', `${key}_${k.id}`), kref = F.doc(db, 'kids', k.id);
+  await F.runTransaction(db, async tx => {
+    const ds = await tx.get(dref); if (ds.exists()) return;
+    tx.set(dref, { kidId: k.id, ownerUid: k.ownerUid, date: key, amount: rate, at: F.serverTimestamp() });
+    tx.update(kref, { balance: F.increment(-rate), activeMonths: F.arrayUnion(key.slice(0, 7)) });
+  });
+  k.balance = (k.balance || 0) - rate;
+}
+
+const actions = {
+  google: () => A.signInWithPopup(auth, new A.GoogleAuthProvider()),
+  signout: () => A.signOut(auth),
+  tab: el => openTab(el.dataset.tab),
+  print: () => window.print(),
+  deliver: async el => { await deliver(kidById(el.dataset.id)); await loadDay(); render(); toast('Marked delivered. Tap WhatsApp or SMS to notify.'); },
+  deliverall: async el => {
+    const ks = S.dayData.list.filter(k => schoolName(k) === el.dataset.school && !S.dayData.delivered.has(k.id));
+    if (!confirm(`Mark ${ks.length} tiffins delivered at ${el.dataset.school}?`)) return;
+    for (const k of ks) await deliver(k);
+    await loadDay(); render(); toast(`${ks.length} marked delivered`);
+  },
+  undeliver: async el => {
+    const k = kidById(el.dataset.id), dref = F.doc(db, 'deliveries', `${S.day}_${k.id}`);
+    await F.runTransaction(db, async tx => {
+      const ds = await tx.get(dref); if (!ds.exists()) return;
+      tx.delete(dref); tx.update(F.doc(db, 'kids', k.id), { balance: F.increment(ds.data().amount || 0) });
+    });
+    await loadBase(); await loadDay(); render(); toast('Delivery undone and amount refunded to balance');
+  },
+  verify: async el => {
+    const id = el.dataset.id, amt = Math.round(Number($('#amt-' + id).value));
+    if (!(amt > 0)) return toast('Enter the amount received.');
+    const p = S.payments.pending.find(x => x.id === id), k = kidById(p.kidId);
+    await F.runTransaction(db, async tx => {
+      const ps = await tx.get(F.doc(db, 'payments', id)); if (ps.data().status !== 'pending') return;
+      tx.update(F.doc(db, 'payments', id), { status: 'verified', amount: amt, verifiedAt: F.serverTimestamp() });
+      tx.update(F.doc(db, 'kids', p.kidId), { balance: F.increment(amt) });
+    });
+    if (k) window.open(waLink(k.phone, msg.paid(k, amt)), '_blank', 'noopener');
+    await loadBase(); await loadPayments(); render(); toast('Verified and added to balance');
+  },
+  reject: async el => {
+    if (!confirm('Mark this payment as not received?')) return;
+    await F.updateDoc(F.doc(db, 'payments', el.dataset.id), { status: 'rejected', verifiedAt: F.serverTimestamp() });
+    await loadPayments(); render();
+  },
+  adjust: async el => {
+    const k = kidById(el.dataset.id);
+    const v = prompt(`Adjust ${k.name}’s balance (now ${rupee(k.balance)}).\nEnter + to add or − to subtract, e.g. 500 or -170:`);
+    const n = Math.round(Number(v)); if (!v || !n) return;
+    await F.updateDoc(F.doc(db, 'kids', k.id), { balance: F.increment(n) });
+    await loadBase(); render(); toast('Balance updated');
+  },
+  delhol: async el => { await F.deleteDoc(F.doc(db, 'holidays', el.dataset.id)); await loadBase(); render(); },
+  given: async el => {
+    await F.updateDoc(F.doc(db, 'kids', el.dataset.id), { rewardsGiven: F.arrayUnion(el.dataset.r) });
+    await loadBase(); render(); toast('Marked as given');
+  }
+};
+
+document.addEventListener('click', async e => {
+  const el = e.target.closest('[data-act]'); if (!el || el.disabled || S.busy) return;
+  S.busy = true;
+  try { await actions[el.dataset.act]?.(el); } catch (x) { toast(friendlyError(x)); }
+  finally { S.busy = false; }
+});
+
+document.addEventListener('change', async e => {
+  const t = e.target;
+  try {
+    if (t.id === 'daypick' && t.value) { S.day = t.value; await loadDay(); render(); }
+    if (t.id === 'm-date') fillMenu();
+    if (t.dataset.status) { await F.updateDoc(F.doc(db, 'kids', t.dataset.status), { status: t.value }); await loadBase(); toast('Status updated'); }
+  } catch (x) { toast(friendlyError(x)); }
+});
+document.addEventListener('input', e => {
+  if (e.target.id === 'search') { S.search = e.target.value; const pos = e.target.selectionStart; render(); const s = $('#search'); s.focus(); s.setSelectionRange(pos, pos); }
+});
+
+document.addEventListener('submit', async e => {
+  e.preventDefault();
+  const val = id => ($('#' + id)?.value || '').trim();
+  try {
+    if (e.target.id === 'menuform') {
+      const key = val('m-date'); if (!key) return toast('Choose a date.');
+      await F.setDoc(F.doc(db, 'menus', key), { fruit: val('m-fruit'), lunch: val('m-lunch'), snack: val('m-snack'), note: val('m-note'), updatedAt: F.serverTimestamp() });
+      toast('Menu saved. Parents can see it now.');
+    }
+    if (e.target.id === 'holform') {
+      const a = val('h-from'), b = val('h-to') || a, school = val('h-school'), note = val('h-note');
+      if (!a || b < a) return toast('Choose the dates.');
+      for (let d = fromKey(a); keyOf(d) <= b; d = addDays(d, 1))
+        await F.setDoc(F.doc(db, 'holidays', `${keyOf(d)}_${slug(school)}`), { date: keyOf(d), school, note });
+      await loadBase(); render(); toast('Holiday saved');
+    }
+    if (e.target.id === 'setform') {
+      const num = id => Math.max(0, Math.round(Number(val(id)) || 0));
+      const schools = val('s-schools').split('\n').map(l => l.split('|').map(x => x.trim())).filter(x => x[0]).map(([name, area]) => ({ name, area: area || '' }));
+      const rewards = val('s-rewards').split('\n').map(l => l.split('|').map(x => x.trim())).filter(x => Number(x[0]) > 0 && x[2])
+        .map(([m, t, name]) => ({ months: Number(m), type: t.toLowerCase() === 'goodie' ? 'goodie' : 'badge', name }));
+      await F.setDoc(F.doc(db, 'config', 'settings'), {
+        prices: { fruit: num('s-fruit'), lunch: num('s-lunch'), snack: num('s-snack') },
+        upiId: val('s-upi'), payeeName: val('s-payee'), whatsapp: val('s-wa').replace(/\D/g, ''),
+        areas: val('s-areas').split(',').map(x => x.trim()).filter(Boolean), schools, rewards
+      }, { merge: true });
+      await loadBase(); render(); toast('Settings saved');
+    }
+  } catch (x) { toast(friendlyError(x)); }
+});
+
+A.onAuthStateChanged(auth, async user => {
+  S.user = user;
+  try {
+    if (user && CONFIG.ADMIN_EMAILS.includes(user.email)) { await loadBase(); await openTab(S.tab); }
+    else render(true);
+  } catch (x) { $('#view').innerHTML = `<div class="card"><p style="margin:0">${esc(friendlyError(x))}</p></div>`; }
+});
+</script>
+</body>
+</html>
