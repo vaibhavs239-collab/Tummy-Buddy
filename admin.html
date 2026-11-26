@@ -23,11 +23,12 @@ import { A, F, auth, db, CONFIG, esc, rupee, keyOf, fromKey, addDays, niceDate, 
 
 const $ = s => document.querySelector(s);
 const TABS = [['today', 'Today'], ['menu', 'Menu'], ['payments', 'Payments'], ['customers', 'Customers'],
-  ['holidays', 'Holidays'], ['rewards', 'Rewards'], ['birthdays', 'Birthdays'], ['settings', 'Settings']];
+  ['waitlist', 'Waitlist'], ['holidays', 'Holidays'], ['rewards', 'Rewards'], ['birthdays', 'Birthdays'], ['settings', 'Settings']];
 const S = { user: null, st: CONFIG.DEFAULTS, tab: 'today', kids: [], holidays: [], day: keyOf(new Date()),
-  dayData: null, payments: [], search: '', busy: false };
+  dayData: null, payments: [], waitlist: [], search: '', busy: false };
 const kidById = id => S.kids.find(k => k.id === id);
 const first = n => String(n || '').split(' ')[0];
+const safeUrl = u => /^https?:\/\//i.test(u || '') ? esc(u) : '';
 
 // ---------------- data ----------------
 async function loadBase() {
@@ -62,13 +63,20 @@ async function loadPayments() {
   S.payments = { pending: map(pq), verified: map(vq).slice(0, 30) };
 }
 
+async function loadWaitlist() {
+  const q = await F.getDocs(F.collection(db, 'waitlist'));
+  S.waitlist = q.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+}
+
 // ---------------- message templates (free: opens WhatsApp / SMS with text ready) ----------------
 const msg = {
   delivered: k => `Hi ${first(k.parentName)}, ${first(k.name)}’s Tummy Buddy tiffin has been delivered at ${k.gate} today. Balance: ${rupee((k.balance || 0))}. Have a healthy day!`,
-  paid: (k, amt) => `Hi ${first(k.parentName)}, we’ve received ${rupee(amt)} for ${first(k.name)}. New Tummy Buddy balance: ${rupee((k.balance || 0) + amt)}. Thank you!`,
+  paid: (k, amt, dep = 0) => `Hi ${first(k.parentName)}, we’ve received ${rupee(amt)} for ${first(k.name)}${dep ? ` (includes ${rupee(dep)} refundable tiffin security)` : ''}. New Tummy Buddy balance: ${rupee((k.balance || 0) + amt - dep)}. Thank you!`,
   low: k => `Hi ${first(k.parentName)}, ${first(k.name)}’s Tummy Buddy balance is ${rupee(k.balance)}. Please top up in the app to keep meals coming.`,
   bday: k => `Happy birthday, ${first(k.name)}! Wishing you a joyful year from all of us at Tummy Buddy. A small surprise is coming with your tiffin!`,
-  reward: (k, r) => `Congratulations ${first(k.name)}! You’ve completed ${r.months} months with Tummy Buddy and unlocked: ${r.name}. Thank you for staying with us!`
+  reward: (k, r) => `Congratulations ${first(k.name)}! You’ve completed ${r.months} months with Tummy Buddy and unlocked: ${r.name}. Thank you for staying with us!`,
+  refund: (k, amt) => `Hi ${first(k.parentName)}, we’ve refunded your tiffin security of ${rupee(amt)} for ${first(k.name)}. Thank you for being part of Tummy Buddy!`,
+  avail: w => `Hi ${first(w.parentName)}, good news! Tummy Buddy now delivers to your area (pin ${w.pin}). Sign in to the app to start ${first(w.name)}’s meal plan.`
 };
 const msgButtons = (k, text) => `<a class="btn small" target="_blank" rel="noopener" href="${waLink(k.phone, text)}">WhatsApp</a>
   <a class="btn small" href="${smsLink(k.phone, text)}">SMS</a>`;
@@ -132,9 +140,9 @@ function menuView() {
 function paymentsView() {
   const P = S.payments;
   const row = p => { const k = kidById(p.kidId); return `<tr><td>${p.createdAt ? new Date(p.createdAt.seconds * 1000).toLocaleString('en-IN') : ''}</td>
-    <td><b>${esc(p.kidName)}</b><br><span class="small">${esc(p.parentName)} · ${esc(p.phone)}</span></td><td>${esc(p.utr)}</td>`; };
+    <td><b>${esc(p.kidName)}</b><br><span class="small">${esc(p.parentName)} · ${esc(p.phone)}</span></td><td>${esc(p.utr)}${p.deposit ? `<br><span class="small">incl. ${rupee(p.deposit)} security</span>` : ''}</td>`; };
   return `<div class="stack"><section class="card"><h2>Waiting for verification (${P.pending.length})</h2>
-    <p class="small" style="margin:0">Match each UTR in your UPI app or bank statement before verifying. Verifying adds the amount to the child’s balance.</p>
+    <p class="small" style="margin:0">Match each UTR in your UPI app or bank statement before verifying. Verifying adds the amount to the child’s balance. Any tiffin security in the payment is kept separately as a refundable deposit.</p>
     <div class="scroll"><table><thead><tr><th>Received</th><th>Child / parent</th><th>UTR</th><th>Amount (₹)</th><th>Action</th></tr></thead><tbody>
     ${P.pending.map(p => `${row(p)}<td><input type="number" min="1" id="amt-${p.id}" value="${p.amount}" aria-label="Amount received" style="width:110px;min-height:40px;border:1.5px solid var(--line);border-radius:10px;padding:0 8px;background:var(--surface)"></td>
       <td><div class="row"><button class="btn small primary" data-act="verify" data-id="${p.id}">Verify</button><button class="btn small" data-act="reject" data-id="${p.id}">Not received</button></div></td></tr>`).join('')
@@ -143,29 +151,56 @@ function paymentsView() {
     ${P.verified.map(p => `${row(p)}<td>${rupee(p.amount)}</td></tr>`).join('') || '<tr><td colspan="4">None yet.</td></tr>'}</tbody></table></div></section></div>`;
 }
 
+function depositCell(k) {
+  if (!(k.deposit > 0)) return '';
+  if (k.status !== 'ended') return '';
+  const due = k.endedAt ? addDays(fromKey(k.endedAt), 7) : null;
+  const ready = !due || keyOf(new Date()) >= keyOf(due);
+  return `<span class="small">${due ? (ready ? 'Refund is due now' : 'Refund on or after ' + niceDate(due)) : 'Refund due'}</span>
+    <button class="btn small" data-act="refunddep" data-id="${k.id}">Refund ${rupee(k.deposit)} security</button>`;
+}
+
 function customersView() {
   const q = S.search.toLowerCase();
   const ks = S.kids.filter(k => !q || [k.name, k.parentName, k.phone, schoolName(k)].join(' ').toLowerCase().includes(q));
   const active = S.kids.filter(k => k.status === 'active');
   const totalBal = S.kids.reduce((a, k) => a + (k.balance || 0), 0);
+  const totalDep = S.kids.reduce((a, k) => a + (k.deposit || 0), 0);
   return `<div class="stack"><div class="counts">
       <div class="count"><span class="small">Active</span><b>${active.length}</b></div>
       <div class="count"><span class="small">Daily value</span><b>${rupee(active.reduce((a, k) => a + perDay(k, S.st), 0))}</b></div>
       <div class="count"><span class="small">Balances held</span><b>${rupee(totalBal)}</b></div>
+      <div class="count"><span class="small">Security held</span><b>${rupee(totalDep)}</b></div>
       <div class="count"><span class="small">Low balance</span><b>${active.filter(k => k.balance < perDay(k, S.st) * 3).length}</b></div></div>
     <label class="field noprint" style="max-width:420px">Search name, parent, phone or school<input id="search" value="${esc(S.search)}"></label>
     <div class="card"><div class="scroll"><table><thead><tr><th>Name</th><th>School</th><th>Parent</th><th>Plan</th><th>Balance</th><th>Status</th><th>Actions</th></tr></thead><tbody>
     ${ks.map(k => { const rate = perDay(k, S.st); return `<tr>
       <td><b>${esc(k.name)}</b><br><span class="small">${k.role === 'Student' ? 'Class ' + esc(k.cls) + esc(k.section || '') : 'Staff'} · ${esc(k.gate)}</span></td>
-      <td>${esc(schoolName(k))}${k.school === 'Other' ? `<br><span class="small">${esc(k.otherAddress)}, ${esc(k.area)}</span>` : ''}</td>
+      <td>${esc(schoolName(k))}${k.school === 'Other' ? `<br><span class="small">${esc(k.otherAddress)}, ${esc(k.pin || k.area || '')}${safeUrl(k.mapLink) ? ` · <a href="${safeUrl(k.mapLink)}" target="_blank" rel="noopener">Map</a>` : ''}</span>` : ''}</td>
       <td>${esc(k.parentName)}<br><span class="small">${esc(k.phone)}</span></td>
-      <td>${rupee(rate)}/day<br><span class="small">${k.snack ? 'With snack' : 'Fruit + lunch'} · ${k.saturday ? 'Sat' : 'No Sat'}${k.sunday ? ' · Sun' : ''}</span></td>
+      <td>${rupee(rate)}/day<br><span class="small">${k.snack ? 'With snack' : 'Fruit + lunch'} · ${k.saturday ? 'Sat' : 'No Sat'}</span>
+        ${k.depositRequired || k.deposit > 0 ? `<br><span class="small">Security: ${k.deposit > 0 ? rupee(k.deposit) + ' held' : 'not paid'}</span>` : ''}</td>
       <td>${rupee(k.balance)}${k.balance < rate * 3 ? ' <span class="tag off">Low</span>' : ''}</td>
       <td><select data-status="${k.id}" aria-label="Status for ${esc(k.name)}" style="min-height:40px;border-radius:10px;border:1.5px solid var(--line);background:var(--surface)">
         ${['active', 'paused', 'ended'].map(s => `<option ${k.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></td>
       <td><div class="row"><button class="btn small" data-act="adjust" data-id="${k.id}">Adjust balance</button>
-        ${k.balance < rate * 3 ? msgButtons(k, msg.low(k)) : `<a class="btn small" target="_blank" rel="noopener" href="${waLink(k.phone, '')}">WhatsApp</a>`}</div></td></tr>`; }).join('')
+        ${k.balance < rate * 3 ? msgButtons(k, msg.low(k)) : `<a class="btn small" target="_blank" rel="noopener" href="${waLink(k.phone, '')}">WhatsApp</a>`}
+        ${depositCell(k)}</div></td></tr>`; }).join('')
       || '<tr><td colspan="7">No customers yet.</td></tr>'}</tbody></table></div></div></div>`;
+}
+
+function waitlistView() {
+  const W = S.waitlist;
+  return `<div class="card"><h2>Waitlist: areas we don’t serve yet (${W.length})</h2>
+    <p class="small" style="margin:0">These families asked for service outside your pin codes. When you start delivering there, add the pin code in Settings, then message them.</p>
+    <div class="scroll"><table><thead><tr><th>Date</th><th>Child / parent</th><th>School or centre</th><th>Pin</th><th>Actions</th></tr></thead><tbody>
+    ${W.map(w => `<tr><td>${w.createdAt ? new Date(w.createdAt.seconds * 1000).toLocaleDateString('en-IN') : ''}</td>
+      <td><b>${esc(w.name)}</b><br><span class="small">${esc(w.parentName)} · ${esc(w.phone)}</span></td>
+      <td>${esc(w.school)}<br><span class="small">${esc(w.address)}${safeUrl(w.mapLink) ? ` · <a href="${safeUrl(w.mapLink)}" target="_blank" rel="noopener">Map</a>` : ''}</span></td>
+      <td>${esc(w.pin)}</td>
+      <td><div class="row"><a class="btn small" target="_blank" rel="noopener" href="${waLink(w.phone, msg.avail(w))}">WhatsApp</a>
+        <button class="btn small" data-act="delwait" data-id="${w.id}">Remove</button></div></td></tr>`).join('')
+      || '<tr><td colspan="5">Nobody on the waitlist yet.</td></tr>'}</tbody></table></div></div>`;
 }
 
 function holidaysView() {
@@ -214,10 +249,12 @@ function settingsView() {
     <div class="grid2"><label class="field">Fruit box price (₹/day)<input type="number" id="s-fruit" value="${p.fruit}"></label>
       <label class="field">Lunch price (₹/day)<input type="number" id="s-lunch" value="${p.lunch}"></label>
       <label class="field">Snack price (₹/day)<input type="number" id="s-snack" value="${p.snack}"></label>
+      <label class="field">Tiffin security deposit (₹, one time)<input type="number" id="s-deposit" value="${st.deposit ?? 500}"></label>
       <label class="field">UPI ID for payments<input id="s-upi" value="${esc(st.upiId)}"></label>
       <label class="field">Name shown in UPI apps<input id="s-payee" value="${esc(st.payeeName)}"></label>
       <label class="field">Your WhatsApp (91 + number)<input id="s-wa" value="${esc(st.whatsapp)}"></label></div>
     <label class="field">Service areas (comma separated)<input id="s-areas" value="${esc(st.areas.join(', '))}"></label>
+    <label class="field">Service pin codes (comma separated, 6 digits each)<input id="s-pins" value="${esc((st.pincodes || []).join(', '))}"></label>
     <label class="field">Schools: one per line as Name | Area<textarea id="s-schools">${esc(st.schools.map(s => `${s.name} | ${s.area}`).join('\n'))}</textarea></label>
     <label class="field">Rewards: one per line as Months | badge or goodie | Name<textarea id="s-rewards">${esc(rewardsOf(st).map(r => `${r.months} | ${r.type} | ${r.name}`).join('\n'))}</textarea></label>
     <p class="small" style="margin:0">Price changes apply to future deliveries. Balances already paid are not changed.</p>
@@ -231,7 +268,7 @@ function render(focus) {
       <button class="btn primary block" data-act="google">Sign in with Google</button></div>`;
   else if (!CONFIG.ADMIN_EMAILS.includes(S.user.email)) v.innerHTML = `<div class="card" style="max-width:480px;margin:40px auto">
       <h2>Not authorised</h2><p style="margin:0">${esc(S.user.email)} is not an admin account.</p></div>`;
-  else v.innerHTML = { today: todayView, menu: menuView, payments: paymentsView, customers: customersView,
+  else v.innerHTML = { today: todayView, menu: menuView, payments: paymentsView, customers: customersView, waitlist: waitlistView,
     holidays: holidaysView, rewards: rewardsView, birthdays: birthdaysView, settings: settingsView }[S.tab]();
   if (S.tab === 'menu' && S.user) fillMenu();
   if (focus) v.focus({ preventScroll: true });
@@ -247,6 +284,7 @@ async function openTab(tab) {
   S.tab = tab;
   if (tab === 'today') await loadDay();
   if (tab === 'payments') await loadPayments();
+  if (tab === 'waitlist') await loadWaitlist();
   render(true);
 }
 
@@ -285,12 +323,15 @@ const actions = {
     const id = el.dataset.id, amt = Math.round(Number($('#amt-' + id).value));
     if (!(amt > 0)) return toast('Enter the amount received.');
     const p = S.payments.pending.find(x => x.id === id), k = kidById(p.kidId);
+    const dep = Math.min(Math.max(0, Math.round(Number(p.deposit) || 0)), amt);
     await F.runTransaction(db, async tx => {
       const ps = await tx.get(F.doc(db, 'payments', id)); if (ps.data().status !== 'pending') return;
-      tx.update(F.doc(db, 'payments', id), { status: 'verified', amount: amt, verifiedAt: F.serverTimestamp() });
-      tx.update(F.doc(db, 'kids', p.kidId), { balance: F.increment(amt) });
+      tx.update(F.doc(db, 'payments', id), { status: 'verified', amount: amt, deposit: dep, verifiedAt: F.serverTimestamp() });
+      tx.update(F.doc(db, 'kids', p.kidId), dep
+        ? { balance: F.increment(amt - dep), deposit: F.increment(dep) }
+        : { balance: F.increment(amt) });
     });
-    if (k) window.open(waLink(k.phone, msg.paid(k, amt)), '_blank', 'noopener');
+    if (k) window.open(waLink(k.phone, msg.paid(k, amt, dep)), '_blank', 'noopener');
     await loadBase(); await loadPayments(); render(); toast('Verified and added to balance');
   },
   reject: async el => {
@@ -304,6 +345,18 @@ const actions = {
     const n = Math.round(Number(v)); if (!v || !n) return;
     await F.updateDoc(F.doc(db, 'kids', k.id), { balance: F.increment(n) });
     await loadBase(); render(); toast('Balance updated');
+  },
+  refunddep: async el => {
+    const k = kidById(el.dataset.id), amt = k.deposit || 0;
+    if (!(amt > 0)) return;
+    if (!confirm(`Refund ${rupee(amt)} tiffin security to ${k.parentName}? Send the money by UPI first, then press OK to record it.`)) return;
+    await F.updateDoc(F.doc(db, 'kids', k.id), { deposit: 0, depositRequired: false, depositRefundedAmount: amt, depositRefundedAt: F.serverTimestamp() });
+    window.open(waLink(k.phone, msg.refund(k, amt)), '_blank', 'noopener');
+    await loadBase(); render(); toast('Security refund recorded');
+  },
+  delwait: async el => {
+    if (!confirm('Remove this family from the waitlist?')) return;
+    await F.deleteDoc(F.doc(db, 'waitlist', el.dataset.id)); await loadWaitlist(); render();
   },
   delhol: async el => { await F.deleteDoc(F.doc(db, 'holidays', el.dataset.id)); await loadBase(); render(); },
   given: async el => {
@@ -324,7 +377,11 @@ document.addEventListener('change', async e => {
   try {
     if (t.id === 'daypick' && t.value) { S.day = t.value; await loadDay(); render(); }
     if (t.id === 'm-date') fillMenu();
-    if (t.dataset.status) { await F.updateDoc(F.doc(db, 'kids', t.dataset.status), { status: t.value }); await loadBase(); toast('Status updated'); }
+    if (t.dataset.status) {
+      const upd = { status: t.value, endedAt: t.value === 'ended' ? keyOf(new Date()) : F.deleteField() };
+      await F.updateDoc(F.doc(db, 'kids', t.dataset.status), upd);
+      await loadBase(); render(); toast('Status updated');
+    }
   } catch (x) { toast(friendlyError(x)); }
 });
 document.addEventListener('input', e => {
@@ -353,9 +410,10 @@ document.addEventListener('submit', async e => {
       const rewards = val('s-rewards').split('\n').map(l => l.split('|').map(x => x.trim())).filter(x => Number(x[0]) > 0 && x[2])
         .map(([m, t, name]) => ({ months: Number(m), type: t.toLowerCase() === 'goodie' ? 'goodie' : 'badge', name }));
       await F.setDoc(F.doc(db, 'config', 'settings'), {
-        prices: { fruit: num('s-fruit'), lunch: num('s-lunch'), snack: num('s-snack') },
+        prices: { fruit: num('s-fruit'), lunch: num('s-lunch'), snack: num('s-snack') }, deposit: num('s-deposit'),
         upiId: val('s-upi'), payeeName: val('s-payee'), whatsapp: val('s-wa').replace(/\D/g, ''),
-        areas: val('s-areas').split(',').map(x => x.trim()).filter(Boolean), schools, rewards
+        areas: val('s-areas').split(',').map(x => x.trim()).filter(Boolean),
+        pincodes: val('s-pins').split(',').map(x => x.trim()).filter(x => /^\d{6}$/.test(x)), schools, rewards
       }, { merge: true });
       await loadBase(); render(); toast('Settings saved');
     }

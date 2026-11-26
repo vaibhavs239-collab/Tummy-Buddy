@@ -24,9 +24,12 @@ import { A, F, auth, db, CONFIG, esc, rupee, keyOf, fromKey, addDays, niceDate, 
 
 const $ = s => document.querySelector(s);
 const S = { user: null, st: CONFIG.DEFAULTS, kids: [], holidays: [], menu: null, offs: {}, deliveries: [], payments: [],
-  view: 'home', kidId: null, calOffset: 0, payPlan: 'this', otp: null, busy: false };
+  view: 'home', kidId: null, calOffset: 0, payPlan: 'this', otp: null, busy: false, wlPin: '' };
 const kid = () => S.kids.find(k => k.id === S.kidId);
 const pendingFor = k => S.payments.filter(p => p.kidId === k.id && p.status === 'pending').reduce((a, p) => a + (p.amount || 0), 0);
+const pendingDepFor = k => S.payments.filter(p => p.kidId === k.id && p.status === 'pending').reduce((a, p) => a + (p.deposit || 0), 0);
+const pins = () => S.st.pincodes || [];
+const depositAmt = () => S.st.deposit ?? 500;
 const isHoliday = (k, key) => S.holidays.some(h => h.date === key && (h.school === 'ALL' || h.school === schoolName(k)));
 
 // ---------------- data ----------------
@@ -69,13 +72,15 @@ function landing() {
     <div class="price"><span class="small">Lunch</span><b>${rupee(p.lunch)}</b><span class="small">per day</span></div>
     <div class="price"><span class="small">Snack (optional)</span><b>${rupee(p.snack)}</b><span class="small">per day</span></div>
   </div>
+  <p class="center" style="margin:0;font-weight:800">Fruit box + Lunch: ${rupee(p.fruit + p.lunch)} per day</p>
   <div class="card"><h2>How it works</h2>
     <ol style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px">
       <li>Sign in and add your child’s school, class, gate and break timings.</li>
       <li>Pay for the month by UPI. Your payment becomes meal balance.</li>
       <li>Only delivered days are deducted. Mark leave by 10 PM the day before and that day’s amount stays in your balance.</li>
       <li>See the day’s menu by 7 AM and track each delivery.</li>
-    </ol></div>
+    </ol>
+    <p class="small" style="margin:0">A one-time tiffin security of ${rupee(depositAmt())} is collected at the start. It is refundable 7 days after you stop the service. No tiffin service on Sunday.</p></div>
   ${badge3 || goodie ? `<div class="card"><h2>Loyalty rewards</h2><p style="margin:0">${badge3 ? `Stay ${badge3.months} months in a row to earn the <b>${esc(badge3.name)}</b> e-badge` : ''}${badge3 && goodie ? ', and continue to unlock a ' : ''}${goodie ? `<b>${esc(goodie.name)}</b>` : ''}.</p></div>` : ''}
   <div class="card"><h2>Where we deliver</h2><p style="margin:0">${S.st.areas.map(esc).join(' · ')}, Lucknow</p></div>
   <div class="card" id="login">${loginBox()}</div>
@@ -104,6 +109,13 @@ function home() {
     <button class="btn outline" data-act="add">+ Add another child or staff</button>${paymentsList()}</div>`;
 }
 
+function waitlisted() {
+  return `<div class="card"><h2>Thank you!</h2>
+    <p style="margin:0">We don’t deliver to pin code ${esc(S.wlPin)} yet. We have saved your details and will notify you once service is available in your area.</p>
+    <p class="small" style="margin:0">We currently deliver in ${S.st.areas.map(esc).join(', ')}.</p>
+    <button class="btn primary" data-act="home">Back to home</button></div>`;
+}
+
 function kidCard(k) {
   const rate = perDay(k, S.st), t = new Date(), tk = keyOf(t);
   const del = S.deliveries.find(d => d.kidId === k.id && d.date === tk);
@@ -118,12 +130,15 @@ function kidCard(k) {
     : '<p class="small" style="margin:0">Today’s menu will be posted by 7 AM.</p>';
   const st = streakOf(k), nx = nextReward(k, S.st);
   const who = k.role === 'Student' ? `Class ${esc(k.cls)}${esc(k.section || '')}` : 'Staff';
+  const depPending = k.depositRequired && !(k.deposit > 0) && pendingDepFor(k) === 0;
   return `<article class="card">
     <div class="between"><div><h2>${esc(k.name)}</h2><span class="small">${esc(schoolName(k))} · ${who} · ${esc(k.gate)}</span></div>${status}</div>
     <div class="between"><div><span class="small">Meal balance</span><div class="big">${rupee(k.balance)}</div>
       <span class="small">${rupee(rate)} per day${pend ? ` · ${rupee(pend)} payment being verified` : ''}</span></div>
       <button class="btn primary" data-act="pay" data-id="${k.id}">Pay / top up</button></div>
     ${k.balance < rate * 3 ? '<div class="note">Balance is low. Top up to keep meals coming.</div>' : ''}
+    ${depPending ? `<div class="note">Tiffin security of ${rupee(depositAmt())} is pending. You can pay it in Pay / top up. It is refundable 7 days after you stop the service.</div>` : ''}
+    ${k.deposit > 0 ? `<p class="small" style="margin:0">Tiffin security held: ${rupee(k.deposit)} (refundable 7 days after you stop the service).</p>` : ''}
     ${del ? `<p class="small" style="margin:0">Delivered today${del.at ? ' at ' + new Date(del.at.seconds * 1000).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' }) : ''}.</p>` : ''}
     <div class="stack" style="gap:6px"><h3>Today, ${niceDate(t)}</h3>${menu}</div>
     <div class="between"><div><span class="small">Rewards</span><div style="font-weight:800">${st} month streak</div>
@@ -137,15 +152,16 @@ function kidCard(k) {
 function paymentsList() {
   if (!S.payments.length) return '';
   const name = id => S.kids.find(k => k.id === id)?.name || '';
-  return `<div class="card"><h2>Payments</h2>${S.payments.slice(0, 8).map(p => `<div class="kv"><span>${p.createdAt ? new Date(p.createdAt.seconds * 1000).toLocaleDateString('en-IN') : ''} · ${esc(name(p.kidId))}</span>
+  return `<div class="card"><h2>Payments</h2>${S.payments.slice(0, 8).map(p => `<div class="kv"><span>${p.createdAt ? new Date(p.createdAt.seconds * 1000).toLocaleDateString('en-IN') : ''} · ${esc(name(p.kidId))}${p.deposit ? ` · incl. ${rupee(p.deposit)} security` : ''}</span>
     <span>${rupee(p.amount)} <span class="tag ${p.status === 'verified' ? '' : p.status === 'pending' ? 'warn' : 'off'}">${p.status === 'verified' ? 'Added to balance' : p.status === 'pending' ? 'Being verified' : 'Not received'}</span></span></div>`).join('')}</div>`;
 }
 
 function form(k) {
   const st = S.st;
-  const v = k || { role: 'Student', saturday: true, sunday: false, snack: false, school: st.schools[0]?.name,
+  const v = k || { role: 'Student', saturday: false, snack: false, school: st.schools[0]?.name,
     fruitSlot: '10:00–10:15', lunchSlot: '12:30–12:45', snackSlot: '15:00–15:15', phone: (S.user.phoneNumber || '').slice(-10) };
   const slot = (id, val) => `<select id="${id}">${SLOTS.map(s => `<option ${s === val ? 'selected' : ''}>${s}</option>`).join('')}</select>`;
+  const pinBad = v.school === 'Other' && v.pin && !pins().includes(v.pin);
   return `<form class="card" id="kidform" novalidate>
     <h2>${k ? 'Edit details' : 'Add child or staff'}</h2>
     <fieldset style="border:none;margin:0;padding:0"><legend style="font-weight:700;font-size:14px;margin-bottom:8px">Who is this meal for?</legend>
@@ -161,7 +177,10 @@ function form(k) {
     <div id="other" class="stack" ${v.school === 'Other' ? '' : 'hidden'}>
       <label class="field">School or coaching centre name<input id="f-oname" value="${esc(v.otherSchool)}"></label>
       <label class="field">Address<input id="f-oaddr" value="${esc(v.otherAddress)}"></label>
-      <label class="field">Area<select id="f-area">${st.areas.map(a => `<option ${a === v.area ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select></label></div>
+      <div class="grid2"><label class="field">Pin code<input id="f-pin" inputmode="numeric" maxlength="6" placeholder="6-digit pin code" value="${esc(v.pin)}"></label>
+        <label class="field">Google Maps location link (optional)<input id="f-map" type="url" placeholder="https://maps.app.goo.gl/..." value="${esc(v.mapLink)}"></label></div>
+      <p class="small" style="margin:0">To get the link: <a href="https://www.google.com/maps" target="_blank" rel="noopener">open Google Maps</a>, search for the school or coaching centre, tap Share, then Copy link and paste it above.</p>
+      <div class="note" id="pinmsg" ${pinBad ? '' : 'hidden'}>We don’t deliver in this area yet. Save your details and we will notify you once service is available in your area.</div></div>
     <div class="grid2" id="clsrow" ${v.role === 'Staff' ? 'hidden' : ''}>
       <label class="field">Class<input id="f-cls" value="${esc(v.cls)}" placeholder="e.g. 3"></label>
       <label class="field">Section<input id="f-sec" maxlength="3" value="${esc(v.section)}" placeholder="e.g. B"></label></div>
@@ -169,14 +188,18 @@ function form(k) {
     <label class="field">Allergies or food notes (optional)<input id="f-allergy" value="${esc(v.allergies)}" placeholder="e.g. peanuts"></label>
     <div class="card" style="background:var(--tint)"><h3>Meals and break timings</h3>
       <p class="small" style="margin:0">Fruit box and lunch are included for complete nutrition.</p>
+      <div class="kv"><span>Fruit box + Lunch</span><span><b>${rupee(st.prices.fruit + st.prices.lunch)} per day</b></span></div>
       <div class="grid2"><label class="field">Fruit break${slot('f-fslot', v.fruitSlot)}</label><label class="field">Lunch break${slot('f-lslot', v.lunchSlot)}</label></div>
       <label class="check"><input type="checkbox" id="f-snack" ${v.snack ? 'checked' : ''}> Add snack (+${rupee(st.prices.snack)} per day)</label>
       <label class="field" id="snackrow" ${v.snack ? '' : 'hidden'}>Snack break${slot('f-sslot', v.snackSlot)}</label></div>
     <div class="card" style="background:var(--tint)"><h3>Delivery days</h3>
-      <p class="small" style="margin:0">Monday to Friday are always included.</p>
-      <label class="check"><input type="checkbox" id="f-sat" ${v.saturday ? 'checked' : ''}> Saturday (untick if the school is closed on Saturdays)</label>
-      <label class="check"><input type="checkbox" id="f-sun" ${v.sunday ? 'checked' : ''}> Sunday</label></div>
-    ${k ? '' : `<label class="check"><input type="checkbox" id="f-consent"> I agree that Tummy Buddy may store these details, including date of birth, to deliver meals and send birthday wishes.</label>`}
+      <p class="small" style="margin:0">Monday to Friday are always included. No tiffin service on Sunday.</p>
+      <label class="check"><input type="checkbox" id="f-sat" ${v.saturday ? 'checked' : ''}> Saturday delivery</label>
+      <p class="small" style="margin:0">Please select Saturday if you need Saturday delivery. Leave it unchecked if your school is closed on Saturdays.</p></div>
+    ${k ? '' : `<div class="card" style="background:var(--tint)"><h3>Tiffin security</h3>
+      <label class="check"><input type="checkbox" id="f-dep" checked> Tiffin security deposit: ${rupee(depositAmt())} (one time)</label>
+      <p class="small" style="margin:0">Policy: The tiffin security is refundable 7 days after you stop the service.</p></div>
+    <label class="check"><input type="checkbox" id="f-consent"> I agree that Tummy Buddy may store these details, including date of birth, to deliver meals and send birthday wishes.</label>`}
     <p class="small" id="f-err" role="alert" style="color:var(--bad);margin:0"></p>
     <div class="row"><button class="btn primary" type="submit">${k ? 'Save changes' : 'Save and continue'}</button>
       <button class="btn" type="button" data-act="home">Cancel</button></div>
@@ -228,24 +251,33 @@ function countDays(k, y, mo, fromNow) {
   return n;
 }
 
-function pay() {
-  const k = kid(), rate = perDay(k, S.st), now = new Date(), y = now.getFullYear(), mo = now.getMonth();
+// What the parent owes: meals (minus balance and payments being verified) plus any unpaid tiffin security.
+function dueOf(k) {
+  const rate = perDay(k, S.st), now = new Date(), y = now.getFullYear(), mo = now.getMonth();
   const rem = countDays(k, y, mo, true), nxt = countDays(k, y, mo + 1, false);
-  const days = S.payPlan === 'this' ? rem : rem + nxt, pend = pendingFor(k);
-  const due = Math.max(0, days * rate - (k.balance || 0) - pend);
-  const nm = MONTHS[(mo + 1) % 12];
+  const days = S.payPlan === 'this' ? rem : rem + nxt;
+  const pendDep = pendingDepFor(k), mealPend = pendingFor(k) - pendDep;
+  const mealDue = Math.max(0, days * rate - (k.balance || 0) - mealPend);
+  const depDue = k.depositRequired && !(k.deposit > 0) ? Math.max(0, depositAmt() - pendDep) : 0;
+  return { rate, mo, rem, nxt, days, mealPend, mealDue, depDue, due: mealDue + depDue };
+}
+
+function pay() {
+  const k = kid(), D = dueOf(k), nm = MONTHS[(D.mo + 1) % 12];
   return `<div class="stack"><button class="btn small" data-act="home" style="align-self:flex-start">← Back</button>
     <div class="card"><h2>Pay for ${esc(k.name)}</h2>
       <fieldset style="border:none;margin:0;padding:0"><legend class="sr">Plan period</legend><div class="stack" style="gap:8px">
-        <label class="chip"><input type="radio" name="plan" value="this" ${S.payPlan === 'this' ? 'checked' : ''}>Rest of ${MONTHS[mo]} (${rem} days)</label>
-        <label class="chip"><input type="radio" name="plan" value="next" ${S.payPlan === 'next' ? 'checked' : ''}>Rest of ${MONTHS[mo]} + all of ${nm} (${rem + nxt} days)</label></div></fieldset>
-      <div class="kv"><span>${days} days × ${rupee(rate)}</span><span>${rupee(days * rate)}</span></div>
+        <label class="chip"><input type="radio" name="plan" value="this" ${S.payPlan === 'this' ? 'checked' : ''}>Rest of ${MONTHS[D.mo]} (${D.rem} days)</label>
+        <label class="chip"><input type="radio" name="plan" value="next" ${S.payPlan === 'next' ? 'checked' : ''}>Rest of ${MONTHS[D.mo]} + all of ${nm} (${D.rem + D.nxt} days)</label></div></fieldset>
+      <div class="kv"><span>${D.days} days × ${rupee(D.rate)}</span><span>${rupee(D.days * D.rate)}</span></div>
       <div class="kv"><span>Current balance</span><span>−${rupee(k.balance || 0)}</span></div>
-      ${pend ? `<div class="kv"><span>Payment being verified</span><span>−${rupee(pend)}</span></div>` : ''}
-      <div class="kv" style="font-size:18px"><span>Amount to pay</span><span>${rupee(due)}</span></div>
-      <p class="small" style="margin:0">Leave days and holidays are already left out. Any unused amount stays in your balance.</p></div>
+      ${D.mealPend ? `<div class="kv"><span>Payment being verified</span><span>−${rupee(D.mealPend)}</span></div>` : ''}
+      ${D.depDue ? `<div class="kv"><span>Tiffin security (refundable)</span><span>${rupee(D.depDue)}</span></div>` : ''}
+      <div class="kv" style="font-size:18px"><span>Amount to pay</span><span>${rupee(D.due)}</span></div>
+      <p class="small" style="margin:0">Leave days and holidays are already left out. Any unused amount stays in your balance.</p>
+      ${D.depDue ? `<p class="small" style="margin:0">Policy: The tiffin security is refundable 7 days after you stop the service.</p>` : ''}</div>
     <div class="card"><h3>1. Pay by UPI</h3>
-      <label class="field">Amount (₹)<input id="p-amt" type="number" min="1" step="1" value="${due}"></label>
+      <label class="field">Amount (₹)<input id="p-amt" type="number" min="1" step="1" value="${D.due}"></label>
       <button class="btn primary block" data-act="upi">Open UPI app (PhonePe, GPay, Paytm…)</button>
       <p class="small" style="margin:0">On a computer, pay to UPI ID <b>${esc(S.st.upiId)}</b> from any UPI app.</p>
       <h3>2. Confirm your payment</h3>
@@ -280,6 +312,7 @@ function render(focus) {
   else if (S.view === 'cal') v.innerHTML = cal();
   else if (S.view === 'pay') v.innerHTML = pay();
   else if (S.view === 'rewards') v.innerHTML = rewardsView();
+  else if (S.view === 'waitlisted') v.innerHTML = waitlisted();
   else v.innerHTML = home();
   if (focus) { v.focus({ preventScroll: true }); window.scrollTo(0, 0); }
 }
@@ -303,23 +336,34 @@ async function saveKid(e) {
   const role = document.querySelector('input[name=role]:checked')?.value || 'Student';
   const d = {
     role, name: val('f-name'), dob: val('f-dob'), parentName: val('f-parent'), phone: val('f-phone').replace(/\D/g, ''),
-    school: val('f-school'), otherSchool: val('f-oname'), otherAddress: val('f-oaddr'), area: val('f-area'),
+    school: val('f-school'), otherSchool: val('f-oname'), otherAddress: val('f-oaddr'),
+    pin: val('f-pin').replace(/\D/g, ''), mapLink: val('f-map'), area: '',
     cls: role === 'Student' ? val('f-cls') : '', section: role === 'Student' ? val('f-sec').toUpperCase() : '',
     gate: val('f-gate'), allergies: val('f-allergy'), snack: chk('f-snack'),
     fruitSlot: val('f-fslot'), lunchSlot: val('f-lslot'), snackSlot: chk('f-snack') ? val('f-sslot') : '',
-    saturday: chk('f-sat'), sunday: chk('f-sun')
+    saturday: chk('f-sat'), sunday: false
   };
-  if (d.school !== 'Other') { d.otherSchool = ''; d.otherAddress = ''; d.area = S.st.schools.find(s => s.name === d.school)?.area || ''; }
+  if (d.school !== 'Other') { d.otherSchool = ''; d.otherAddress = ''; d.pin = ''; d.mapLink = ''; d.area = S.st.schools.find(s => s.name === d.school)?.area || ''; }
   const err = !d.name ? 'Please enter the name.' : !d.dob ? 'Please enter the date of birth.' : !d.parentName ? 'Please enter the parent’s name.'
     : !/^[6-9]\d{9}$/.test(d.phone) ? 'Please enter a 10-digit mobile number.'
     : d.school === 'Other' && (!d.otherSchool || !d.otherAddress) ? 'Please enter the school name and address.'
+    : d.school === 'Other' && !/^\d{6}$/.test(d.pin) ? 'Please enter the 6-digit pin code of the school or coaching centre.'
+    : d.mapLink && !/^https?:\/\//i.test(d.mapLink) ? 'Please paste the full Google Maps link (it starts with https://).'
     : role === 'Student' && !d.cls ? 'Please enter the class.' : !d.gate ? 'Please enter the delivery gate.'
     : !S.kidId && !chk('f-consent') ? 'Please tick the consent box to continue.' : '';
   if (err) { $('#f-err').textContent = err; return; }
+  const unserved = d.school === 'Other' && !pins().includes(d.pin);
+  if (unserved && S.kidId) { $('#f-err').textContent = 'We don’t deliver to this pin code yet.'; return; }
   const btn = e.target.querySelector('[type=submit]'); btn.disabled = true;
   try {
+    if (unserved) {
+      await F.addDoc(F.collection(db, 'waitlist'), { ownerUid: S.user.uid, role, name: d.name, parentName: d.parentName, phone: d.phone,
+        school: d.otherSchool, address: d.otherAddress, pin: d.pin, mapLink: d.mapLink, createdAt: F.serverTimestamp() });
+      S.wlPin = d.pin; go('waitlisted'); return;
+    }
     if (S.kidId) await F.updateDoc(F.doc(db, 'kids', S.kidId), d);
     else await F.addDoc(F.collection(db, 'kids'), { ...d, ownerUid: S.user.uid, balance: 0, status: 'active',
+      depositRequired: chk('f-dep'), deposit: 0,
       activeMonths: [], rewardsGiven: [], createdAt: F.serverTimestamp(), consentAt: F.serverTimestamp() });
     await loadAll(); toast('Saved'); go('home');
   } catch (x) { btn.disabled = false; $('#f-err').textContent = friendlyError(x); }
@@ -344,8 +388,9 @@ async function submitPay() {
   const k = kid(), amt = Math.round(Number($('#p-amt').value)), utr = $('#p-utr').value.replace(/\D/g, '');
   if (!(amt > 0)) return ($('#p-err').textContent = 'Enter the amount you paid.');
   if (!/^\d{12}$/.test(utr)) return ($('#p-err').textContent = 'Enter the 12-digit UPI reference from your UPI app.');
+  const deposit = Math.min(dueOf(k).depDue, amt);
   await F.addDoc(F.collection(db, 'payments'), { ownerUid: S.user.uid, kidId: k.id, kidName: k.name, parentName: k.parentName,
-    phone: k.phone, amount: amt, utr, plan: S.payPlan, status: 'pending', createdAt: F.serverTimestamp() });
+    phone: k.phone, amount: amt, deposit, utr, plan: S.payPlan, status: 'pending', createdAt: F.serverTimestamp() });
   await loadAll();
   toast('Thank you! We’ll add it to your balance after checking.');
   go('home');
@@ -397,6 +442,12 @@ document.addEventListener('change', e => {
   if (t.id === 'f-school') $('#other').hidden = t.value !== 'Other';
   if (t.id === 'f-snack') $('#snackrow').hidden = !t.checked;
   if (t.name === 'plan') { S.payPlan = t.value; render(); }
+});
+document.addEventListener('input', e => {
+  if (e.target.id === 'f-pin') {
+    const p = e.target.value.replace(/\D/g, ''), m = $('#pinmsg');
+    if (m) m.hidden = !(p.length === 6 && !pins().includes(p));
+  }
 });
 
 A.onAuthStateChanged(auth, async user => {
