@@ -38,7 +38,7 @@ export const schoolName = kid => kid.school === 'Other' ? (kid.otherSchool || 'O
 
 export function isServiceDay(kid, d, holidays) {
   const w = d.getDay();
-  if (w === 0 && !kid.sunday) return false;
+  if (w === 0) return false; // no tiffin service on Sunday
   if (w === 6 && !kid.saturday) return false;
   const k = keyOf(d);
   return !holidays.some(h => h.date === k && (h.school === 'ALL' || h.school === schoolName(kid)));
