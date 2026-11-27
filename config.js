@@ -31,6 +31,10 @@ export const CONFIG = {
     payeeName: 'Tummy Buddy',
     whatsapp: '91XXXXXXXXXX',
     areas: ['Indira Nagar', 'Aliganj', 'Jankipuram', 'Vikas Nagar'],
+    // Refundable tiffin security (one time), refunded 7 days after the service is stopped.
+    deposit: 500,
+    // Pin codes we deliver to. Anyone entering another pin code goes on the waitlist.
+    pincodes: ['226016', '226024', '226021', '226022'],
     // Loyalty rewards by continuous months with deliveries. type: 'badge' (e-badge) or 'goodie' (you hand over a treat).
     rewards: [
       { months: 1, type: 'badge', name: 'Buddy Starter' },
