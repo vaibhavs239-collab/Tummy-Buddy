@@ -15,6 +15,13 @@
   <header class="top" id="top"></header>
   <main id="view" tabindex="-1"><p class="center muted">Loading…</p></main>
 </div>
+<footer class="wrap center" style="padding-top:0">
+  <p class="small" style="margin:6px 0"><b>Help desk:</b>
+    <a href="tel:+919519862863">95198 62863</a> ·
+    <a href="https://wa.me/919519862863" target="_blank" rel="noopener">WhatsApp</a> ·
+    <a href="mailto:tummybuddy.lko@gmail.com">tummybuddy.lko@gmail.com</a></p>
+  <p class="small" style="margin:6px 0 24px">FSSAI Lic. No. 22726739001467</p>
+</footer>
 <div id="recaptcha"></div>
 
 <script type="module">
@@ -279,6 +286,7 @@ function pay() {
     <div class="card"><h3>1. Pay by UPI</h3>
       <label class="field">Amount (₹)<input id="p-amt" type="number" min="1" step="1" value="${D.due}"></label>
       <button class="btn primary block" data-act="upi">Open UPI app (PhonePe, GPay, Paytm…)</button>
+      <button class="btn outline block" data-act="copyupi">Copy UPI ID (${esc(S.st.upiId)})</button>
       <p class="small" style="margin:0">On a computer, pay to UPI ID <b>${esc(S.st.upiId)}</b> from any UPI app.</p>
       <h3>2. Confirm your payment</h3>
       <label class="field">12-digit UPI reference (UTR)<input id="p-utr" inputmode="numeric" maxlength="12" placeholder="Find it in your UPI app’s payment details"></label>
@@ -419,7 +427,15 @@ const actions = {
   upi: () => {
     const amt = Math.round(Number($('#p-amt').value));
     if (!(amt > 0)) return toast('Enter an amount first.');
+    if (!/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+      try { navigator.clipboard.writeText(S.st.upiId); } catch (_) {}
+      return toast('UPI apps open only on a phone. UPI ID copied: pay to it from your phone, then enter the UTR below.');
+    }
     location.href = upiLink(S.st, amt, `Tummy Buddy ${kid().name}`);
+  },
+  copyupi: async () => {
+    try { await navigator.clipboard.writeText(S.st.upiId); toast('UPI ID copied: ' + S.st.upiId); }
+    catch (_) { toast('Pay to UPI ID: ' + S.st.upiId); }
   },
   submitpay: submitPay,
   rewards: el => go('rewards', el.dataset.id),
