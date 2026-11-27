@@ -185,7 +185,7 @@ function customersView() {
         ${['active', 'paused', 'ended'].map(s => `<option ${k.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></td>
       <td><div class="row"><button class="btn small" data-act="adjust" data-id="${k.id}">Adjust balance</button>
         ${k.balance < rate * 3 ? msgButtons(k, msg.low(k)) : `<a class="btn small" target="_blank" rel="noopener" href="${waLink(k.phone, '')}">WhatsApp</a>`}
-        ${depositCell(k)}</div></td></tr>`; }).join('')
+        ${depositCell(k)}<button class="btn small" data-act="delkid" data-id="${k.id}">Delete</button></div></td></tr>`; }).join('')
       || '<tr><td colspan="7">No customers yet.</td></tr>'}</tbody></table></div></div></div>`;
 }
 
@@ -353,6 +353,14 @@ const actions = {
     await F.updateDoc(F.doc(db, 'kids', k.id), { deposit: 0, depositRequired: false, depositRefundedAmount: amt, depositRefundedAt: F.serverTimestamp() });
     window.open(waLink(k.phone, msg.refund(k, amt)), '_blank', 'noopener');
     await loadBase(); render(); toast('Security refund recorded');
+  },
+  delkid: async el => {
+    const k = kidById(el.dataset.id);
+    if (!confirm(`Delete ${k.name} permanently? This removes the customer and their leave days. Their balance (${rupee(k.balance)}) and security deposit (${rupee(k.deposit || 0)}) will be lost. This cannot be undone.`)) return;
+    const offs = await F.getDocs(F.collection(db, 'kids', k.id, 'offs'));
+    for (const o of offs.docs) await F.deleteDoc(o.ref);
+    await F.deleteDoc(F.doc(db, 'kids', k.id));
+    await loadBase(); render(); toast('Customer deleted');
   },
   delwait: async el => {
     if (!confirm('Remove this family from the waitlist?')) return;
